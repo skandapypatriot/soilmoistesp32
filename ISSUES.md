@@ -1,0 +1,73 @@
+# SoilSense Issues / Limitations
+
+Tracked unresolved matters and known limitations. Status legend: `open`, `mitigated`, `blocked`, `resolved`.
+
+## ISS-001
+- **Description:** Default GPIO/I2C/LCD settings are based on common ESP32 dev board wiring and may not match every board or sensor variant.
+- **Impact:** LCD may not display; sensor reading may be wrong pin; I2C failures on some boards.
+- **Relevant files:** `firmware/include/config.h`, `docs/hardware.md`, `firmware/src/display.cpp`
+- **Suggested resolution:** Verify board pinout, run an I2C scanner, and adjust config defaults or expose build flags per board.
+- **Status:** open
+
+## ISS-002
+- **Description:** LCD I2C backpack address varies (commonly 0x27 or 0x3F).
+- **Impact:** Blank LCD despite working firmware.
+- **Relevant files:** `firmware/include/config.h`, `firmware/src/display.cpp`, `docs/hardware.md`
+- **Suggested resolution:** Detect address at boot (scan) or provide a documented config command/build option.
+- **Status:** mitigated (default documented; manual config supported in settings struct)
+
+## ISS-003
+- **Description:** BLE interoperability has not been validated on real Windows hardware with the target ESP32 + NimBLE stack.
+- **Impact:** Connection/notification edge cases may appear (MTU, subscription timing, adapter quirks).
+- **Relevant files:** `desktop/src/ble/windows_ble.rs`, `firmware/src/ble_manager.cpp`, `docs/ble-protocol.md`
+- **Suggested resolution:** Test on Windows 10/11 with real hardware; capture logs and adjust characteristic/notification handling.
+- **Status:** open
+
+## ISS-004
+- **Description:** Windows toast notifications use a generic PowerShell AppID fallback.
+- **Impact:** Toasts may not appear on systems with restrictive notification settings or missing AppID registration.
+- **Relevant files:** `desktop/src/services/notifications.rs`, `docs/portable-app.md`
+- **Suggested resolution:** Add an optional app identity/shortcut install path or use a dedicated notification crate with explicit AppUserModelID handling.
+- **Status:** open
+
+## ISS-005
+- **Description:** Deep sleep disables BLE connectivity; device is unreachable while sleeping.
+- **Impact:** Desktop app cannot receive live data or connect during sleep windows.
+- **Relevant files:** `firmware/src/main.cpp`, `docs/power-management.md`, `desktop/src/app.rs`
+- **Suggested resolution:** Keep sleep disabled for interactive use; or implement a timed "config window" after boot.
+- **Status:** mitigated (documented; sleep disabled by default)
+
+## ISS-006
+- **Description:** Sensor calibration is empirical and probe-dependent; no lab-grade calibration curve is implemented.
+- **Impact:** Moisture % may not match other meters or soil types.
+- **Relevant files:** `firmware/src/sensor.cpp`, `firmware/include/soil_math.h`, `docs/hardware.md`
+- **Suggested resolution:** Allow per-probe calibration profiles; optionally support multi-point calibration in future.
+- **Status:** open
+
+## ISS-007
+- **Description:** No physical hardware validation was performed in Codespaces (no ESP32, no sensor, no LCD, no Windows BLE radio test).
+- **Impact:** Real-world issues may remain undetected.
+- **Relevant files:** `firmware/`, `desktop/`, `docs/`
+- **Suggested resolution:** Flash to ESP32, validate ADC readings, LCD output, BLE scan/connect/notify, and Windows app behavior.
+- **Status:** blocked (no hardware in environment)
+
+## ISS-008
+- **Description:** USB power/noise can affect ADC readings on some boards.
+- **Impact:** Noisy moisture readings.
+- **Relevant files:** `firmware/src/sensor.cpp`, `docs/hardware.md`
+- **Suggested resolution:** Add more filtering, use shielded wiring, add capacitor, or use external ADC if needed.
+- **Status:** open
+
+## ISS-009
+- **Description:** Windows executable is unsigned.
+- **Impact:** SmartScreen/AV warnings may appear.
+- **Relevant files:** `.github/workflows/release.yml`, `docs/portable-app.md`
+- **Suggested resolution:** Sign with a trusted code-signing certificate in a secure release pipeline.
+- **Status:** open
+
+## ISS-010
+- **Description:** `cargo fmt`/full Windows build was not executed locally because Rust toolchain installation was interrupted and Windows BLE target build requires Windows/appropriate environment.
+- **Impact:** CI may reveal formatting/lint/build issues on Windows.
+- **Relevant files:** `desktop/`, `.github/workflows/windows-ci.yml`
+- **Suggested resolution:** Run Windows CI on GitHub Actions; fix any platform-specific compile issues reported.
+- **Status:** open

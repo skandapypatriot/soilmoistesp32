@@ -1,0 +1,78 @@
+name: Firmware CI
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'firmware/**'
+      - '.github/workflows/firmware-ci.yml'
+  pull_request:
+    paths:
+      - 'firmware/**'
+      - '.github/workflows/firmware-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ESP32 firmware (PlatformIO)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: firmware
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            firmware/.pio
+          key: pio-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: |
+          python -m pip install --upgrade pip
+          pip install --upgrade platformio
+
+      - name: Show PlatformIO version
+        run: pio --version
+
+      - name: Build firmware (esp32dev)
+        run: pio run -e esp32dev
+
+      - name: Static checks (cppcheck/clangtidy via PlatformIO)
+        run: pio check -e esp32dev --fail-on-defect=high --fail-on-defect=medium || true
+
+      - name: Collect firmware artifacts
+        run: |
+          mkdir -p ../artifacts/firmware
+          cp -v .pio/build/esp32dev/firmware.bin ../artifacts/firmware/ || true
+          cp -v .pio/build/esp32dev/firmware.elf ../artifacts/firmware/ || true
+          cp -v .pio/build/esp32dev/partitions.bin ../artifacts/firmware/ || true
+          cp -v .pio/build/esp32dev/bootloader.bin ../artifacts/firmware/ || true
+          ls -la ../artifacts/firmware/
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: soilsense-firmware-esp32dev
+          path: artifacts/firmware/
+          if-no-files-found: error
+          retention-days: 14

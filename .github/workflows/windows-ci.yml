@@ -1,0 +1,81 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/windows-ci.yml'
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/windows-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows desktop app
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: desktop
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            desktop -> target
+
+      - name: Show tool versions
+        run: |
+          rustc -V
+          cargo -V
+          rustfmt -V
+          cargo clippy -V
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Tests
+        run: cargo test --all --verbose
+
+      - name: Build release (Windows portable exe)
+        run: cargo build --release --verbose
+
+      - name: Package artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ..\artifacts\windows | Out-Null
+          Copy-Item .\target\release\soilsense-desktop.exe ..\artifacts\windows\SoilSense.exe
+          Get-FileHash ..\artifacts\windows\SoilSense.exe -Algorithm SHA256 | Format-List | Out-File ..\artifacts\windows\SoilSense.exe.sha256.txt
+          Get-ChildItem ..\artifacts\windows
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: soilsense-windows-x64
+          path: artifacts/windows/
+          if-no-files-found: error
+          retention-days: 14

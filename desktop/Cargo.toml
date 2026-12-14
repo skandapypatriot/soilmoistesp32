@@ -1,0 +1,41 @@
+[package]
+name = "soilsense-desktop"
+version = "1.0.0"
+edition = "2021"
+description = "SoilSense native Windows desktop application for ESP32 BLE soil moisture monitoring"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[dependencies]
+eframe = { version = "0.27.2", default-features = true, features = ["default_fonts", "glow"] }
+egui = "0.27.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+csv = "1.3"
+log = "0.4"
+env_logger = "0.11"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58.0", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Enumeration",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "UI_Notifications",
+    "Data_Xml_Dom",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,42 @@
+# Rust
+desktop/target/
+**/*.rs.bk
+
+# PlatformIO
+firmware/.pio/
+firmware/.pioenvs/
+firmware/.piolibdeps/
+.pio/
+
+# IDE/OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+*.exe
+*.bin
+*.elf
+*.map
+*.hex
+
+# Local config / secrets
+*.env
+*.pem
+*.key
+*.p12
+secrets/
+local_settings.json
+history.json
+history.csv
+
+# Logs/temp
+*.log
+/tmp/
+
+# PlatformIO local
+firmware/.clang_complete
+firmware/.gcc-flags.json
