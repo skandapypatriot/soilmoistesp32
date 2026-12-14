@@ -14,6 +14,7 @@ impl LocalStore {
         Self { base_dir }
     }
 
+    #[allow(dead_code)]
     pub fn with_base_dir(base_dir: PathBuf) -> Self {
         Self { base_dir }
     }

@@ -108,6 +108,7 @@ impl MeasurementSnapshot {
         })
     }
 
+    #[allow(dead_code)]
     pub fn to_measurement(&self) -> Measurement {
         Measurement::now(
             self.moisture_percent,

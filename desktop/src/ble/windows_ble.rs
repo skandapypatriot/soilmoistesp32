@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Windows BLE backend using WinRT APIs (windows crate).
 //!
 //! This module runs BLE operations on a dedicated worker thread and communicates

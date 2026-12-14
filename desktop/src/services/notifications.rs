@@ -121,6 +121,7 @@ impl NotificationManager {
     }
 }
 
+#[allow(dead_code)]
 pub fn show_local_notification(title: &str, body: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {

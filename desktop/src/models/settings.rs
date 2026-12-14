@@ -56,6 +56,7 @@ impl DeviceConfig {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn to_device_json(&self) -> serde_json::Value {
         serde_json::json!({
             "dry": self.dry,
@@ -70,6 +71,7 @@ impl DeviceConfig {
         })
     }
 
+    #[allow(dead_code)]
     pub fn from_device_json(json: &str) -> Result<Self, String> {
         let v: serde_json::Value =
             serde_json::from_str(json).map_err(|e| format!("invalid config JSON: {e}"))?;

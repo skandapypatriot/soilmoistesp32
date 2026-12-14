@@ -1,4 +1,5 @@
 //! Non-Windows stub for the BLE backend.
+#![allow(dead_code)]
 //!
 //! The SoilSense desktop app is a Windows-native BLE client. This stub exists so
 //! the project structure compiles on non-Windows hosts for basic checks (fmt/clippy/tests

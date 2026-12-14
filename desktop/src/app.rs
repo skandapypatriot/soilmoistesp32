@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use crate::ble::{BleBackend, BleEvent, ConnectionState, DiscoveredDevice};
 use crate::models::measurement::{Measurement, SensorStatus};
 use crate::models::settings::{AppPreferences, DeviceConfig};

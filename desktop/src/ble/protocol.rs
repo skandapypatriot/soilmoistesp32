@@ -1,7 +1,7 @@
-/// SoilSense BLE GATT protocol v1
-///
-/// Service UUID: 7b1f0001-3c6a-4a2b-9d61-6c2f4f000001
-/// See docs/ble-protocol.md for the authoritative specification.
+//! SoilSense BLE GATT protocol v1
+//!
+//! Service UUID: 7b1f0001-3c6a-4a2b-9d61-6c2f4f000001
+//! See docs/ble-protocol.md for the authoritative specification.
 
 pub const SERVICE_UUID: &str = "7b1f0001-3c6a-4a2b-9d61-6c2f4f000001";
 
