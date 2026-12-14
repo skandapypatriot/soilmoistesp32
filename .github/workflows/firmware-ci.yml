@@ -63,16 +63,26 @@ jobs:
       - name: Collect firmware artifacts
         run: |
           mkdir -p ../artifacts/firmware
-          cp -v .pio/build/esp32dev/firmware.bin ../artifacts/firmware/ || true
-          cp -v .pio/build/esp32dev/firmware.elf ../artifacts/firmware/ || true
-          cp -v .pio/build/esp32dev/partitions.bin ../artifacts/firmware/ || true
-          cp -v .pio/build/esp32dev/bootloader.bin ../artifacts/firmware/ || true
-          ls -la ../artifacts/firmware/
+          cp -v .pio/build/esp32dev/firmware.bin ../artifacts/firmware/soilsense-firmware-esp32dev.bin
+          cp -v .pio/build/esp32dev/firmware.elf ../artifacts/firmware/soilsense-firmware-esp32dev.elf
+          cp -v .pio/build/esp32dev/partitions.bin ../artifacts/firmware/soilsense-partitions-esp32dev.bin
+          cp -v .pio/build/esp32dev/bootloader.bin ../artifacts/firmware/soilsense-bootloader-esp32dev.bin
+          cd ../artifacts/firmware
+          sha256sum * > SHA256SUMS-firmware.txt
+          ls -la
 
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
           name: soilsense-firmware-esp32dev
           path: artifacts/firmware/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload firmware binary (easy download)
+        uses: actions/upload-artifact@v4
+        with:
+          name: soilsense-firmware-bin
+          path: artifacts/firmware/soilsense-firmware-esp32dev.bin
           if-no-files-found: error
           retention-days: 14

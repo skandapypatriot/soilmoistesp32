@@ -58,6 +58,7 @@ jobs:
           cp .pio/build/esp32dev/bootloader.bin ../dist/soilsense-bootloader-esp32dev.bin
           cp .pio/build/esp32dev/partitions.bin ../dist/soilsense-partitions-esp32dev.bin
           cp .pio/build/esp32dev/firmware.elf ../dist/soilsense-firmware-esp32dev.elf
+          ls -la ../dist
 
       - name: Upload firmware dist
         uses: actions/upload-artifact@v4
