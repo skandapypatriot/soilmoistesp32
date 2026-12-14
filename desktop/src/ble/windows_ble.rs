@@ -110,7 +110,7 @@ impl BleBackend {
         let _ = self.cmd_tx.send(Command::Refresh);
     }
     pub fn send_command(&self, cmd: String) {
-        let _ = self.cmd_tx.send(Command::SendCommand(cmd));
+        let _ = self.cmd_tx.send(Command::Send(cmd));
     }
     pub fn write_config(&self, config: DeviceConfig) {
         let _ = self.cmd_tx.send(Command::WriteConfig(config));
