@@ -63,7 +63,7 @@ enum Command {
     Connect(String),
     Disconnect,
     Refresh,
-    SendCommand(String),
+    Send(String),
     WriteConfig(DeviceConfig),
     WriteCalibration(u16, u16),
     WriteThresholds(u8, u8),
@@ -180,7 +180,7 @@ impl Worker {
             Command::Connect(id) => self.connect(&id),
             Command::Disconnect => self.disconnect(),
             Command::Refresh => self.refresh(),
-            Command::SendCommand(c) => self.send_command(&c),
+            Command::Send(c) => self.send_command(&c),
             Command::WriteConfig(cfg) => self.write_config(cfg),
             Command::WriteCalibration(dry, wet) => self.write_calibration(dry, wet),
             Command::WriteThresholds(dry, wet) => self.write_thresholds(dry, wet),
@@ -256,7 +256,7 @@ impl Worker {
                             },
                         );
                         let mut list: Vec<DiscoveredDevice> = map.values().cloned().collect();
-                        list.sort_by(|a, b| b.rssi.unwrap_or(-127).cmp(&a.rssi.unwrap_or(-127)));
+                        list.sort_by_key(|d| std::cmp::Reverse(d.rssi.unwrap_or(-127)));
                         list
                     };
                     let _ = event_tx.send(BleEvent::Devices(dominated));
@@ -768,7 +768,7 @@ fn handle_notification(event_tx: &Sender<BleEvent>, uuid: &str, bytes: &[u8]) {
 }
 
 fn read_ibuffer(buffer: &windows::Storage::Streams::IBuffer) -> windows::core::Result<Vec<u8>> {
-    let len = buffer.Length()? as u32;
+    let len = buffer.Length()?;
     let reader = DataReader::FromBuffer(buffer)?;
     let mut bytes = vec![0u8; len as usize];
     reader.ReadBytes(&mut bytes)?;

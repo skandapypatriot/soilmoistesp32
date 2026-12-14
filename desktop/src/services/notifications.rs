@@ -125,7 +125,7 @@ impl NotificationManager {
 pub fn show_local_notification(title: &str, body: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        return show_windows_toast(title, body);
+        show_windows_toast(title, body)
     }
     #[cfg(not(target_os = "windows"))]
     {
