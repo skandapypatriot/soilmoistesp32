@@ -3,9 +3,11 @@
 
 mod app;
 mod ble;
+mod engine;
 mod models;
 mod services;
 mod storage;
+mod ui;
 
 use app::SoilSenseApp;
 

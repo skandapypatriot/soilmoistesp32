@@ -66,8 +66,15 @@ Tracked unresolved matters and known limitations. Status legend: `open`, `mitiga
 - **Status:** open
 
 ## ISS-010
-- **Description:** `cargo fmt`/full Windows build was not executed locally because Rust toolchain installation was interrupted and Windows BLE target build requires Windows/appropriate environment.
-- **Impact:** CI may reveal formatting/lint/build issues on Windows.
+- **Description:** Local validation is done on Linux plus a cross-target (`x86_64-pc-windows-gnu`) check/clippy; the final native Windows release binary is built and tested in GitHub Actions.
+- **Impact:** Native Windows linking/runtime behavior is confirmed by CI, not by a local Windows machine.
 - **Relevant files:** `desktop/`, `.github/workflows/windows-ci.yml`
-- **Suggested resolution:** Run Windows CI on GitHub Actions; fix any platform-specific compile issues reported.
-- **Status:** open
+- **Suggested resolution:** Keep Windows CI green and smoke-test each release `.exe` on a real Windows 10/11 machine with BLE hardware.
+- **Status:** mitigated (cross-target check/clippy + Linux tests pass; Windows CI covers native build)
+
+## ISS-011
+- **Description:** Background mode keeps a normal minimized window (no system tray icon, no auto-start on login, no Windows service).
+- **Impact:** Closing/minimizing keeps BLE monitoring and notifications alive, but the app must be started manually after reboot and appears in the taskbar.
+- **Relevant files:** `desktop/src/app.rs`, `desktop/src/engine.rs`, `docs/portable-app.md`
+- **Suggested resolution:** Optionally add tray icon support with a notification-area menu if desired, while keeping the app portable and service-free.
+- **Status:** open (documented limitation)

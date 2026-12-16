@@ -28,6 +28,8 @@ windows = { version = "0.58.0", features = [
     "Storage_Streams",
     "UI_Notifications",
     "Data_Xml_Dom",
+    "Win32_System_Com",
+    "Win32_Foundation",
 ] }
 
 [profile.release]

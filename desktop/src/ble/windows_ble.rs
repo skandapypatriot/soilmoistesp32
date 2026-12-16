@@ -71,6 +71,17 @@ enum Command {
     WriteSleepInterval(u32),
 }
 
+/// Initialize COM/WinRT for the calling worker thread (MTA). Safe to call
+/// more than once per thread (returns S_FALSE / RPC_E_CHANGED_MODE, both ignored).
+pub fn ensure_com_initialized() {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+    }
+}
+
 pub struct BleBackend {
     cmd_tx: Sender<Command>,
 }
@@ -87,6 +98,7 @@ impl BleBackend {
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
         thread::spawn(move || {
+            ensure_com_initialized();
             let mut worker = Worker::new(event_tx);
             worker.run(cmd_rx);
         });

@@ -22,10 +22,12 @@ SoilSense is a simple, local-only, USB-powered ESP32 soil moisture monitoring sy
 
 ### Windows desktop app (Rust)
 - Native Windows BLE scan/connect/disconnect
+- Animated gradient UI: aurora background, glass cards, gradient gauge + trend chart, and animated slide-in toasts
 - Live dashboard: moisture %, raw ADC, status, timestamp, firmware version
 - Calibration UI (read current raw, set dry/wet, validate, apply, read back)
 - Settings UI (thresholds, sampling interval, sleep interval, LCD enabled)
 - Local Windows notifications (dry, recovered, sensor error, disconnect) with cooldown
+- Background operation: closing the window minimizes to the taskbar while the engine keeps monitoring and can still raise notifications (toggle in Settings)
 - Local measurement history + CSV export
 - Portable single-file `SoilSense.exe` (no installer, no admin)
 

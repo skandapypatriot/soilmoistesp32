@@ -109,6 +109,7 @@ impl DeviceConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppPreferences {
     pub notifications_enabled: bool,
     pub notify_dry: bool,
@@ -117,6 +118,9 @@ pub struct AppPreferences {
     pub notify_disconnect: bool,
     pub notification_cooldown_secs: u64,
     pub max_history_points: usize,
+    /// When true, closing the window minimizes the app to the taskbar instead
+    /// of exiting, so BLE monitoring + local notifications keep running.
+    pub background_on_close: bool,
 }
 
 impl Default for AppPreferences {
@@ -129,6 +133,7 @@ impl Default for AppPreferences {
             notify_disconnect: true,
             notification_cooldown_secs: 300,
             max_history_points: 500,
+            background_on_close: true,
         }
     }
 }
@@ -160,5 +165,12 @@ mod tests {
         assert_eq!(c.wet, 1500);
         assert_eq!(c.lcd_address, 39);
         assert_eq!(c.name, "Plant1");
+    }
+
+    #[test]
+    fn legacy_preferences_default_background_on() {
+        let p: AppPreferences = serde_json::from_str(r#"{"notifications_enabled":false}"#).unwrap();
+        assert!(!p.notifications_enabled);
+        assert!(p.background_on_close);
     }
 }

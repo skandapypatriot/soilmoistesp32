@@ -36,8 +36,15 @@ Measurement history can be exported to CSV from the UI. The default export path 
 ## Notifications
 
 - Local Windows notifications are generated from BLE data received by the app.
+- In-app toasts fade/slide in over the UI; Windows OS notifications use the local toast API.
 - Notifications only work while the app is running.
 - No notifications are delivered when the app is closed, the device is disconnected, or the ESP32 is in deep sleep.
+
+## Background mode
+
+- By default, closing the window minimizes SoilSense to the taskbar instead of exiting. The BLE worker/engine thread keeps running, so readings, history, and notifications continue while minimized.
+- This is a normal minimized desktop window, not a Windows service: there is no tray icon, auto-start, or admin service. Use **Quit** (or disable `background_on_close` under Settings) to exit completely.
+- If Windows suspends/throttles the app or the BLE radio sleeps, background readings may pause; the app never fakes data.
 
 ## Size / build
 

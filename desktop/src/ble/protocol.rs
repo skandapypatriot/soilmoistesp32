@@ -6,6 +6,7 @@
 pub const SERVICE_UUID: &str = "7b1f0001-3c6a-4a2b-9d61-6c2f4f000001";
 
 pub const CHAR_DEVICE_INFO: &str = "7b1f0002-3c6a-4a2b-9d61-6c2f4f000001";
+pub const PROTOCOL_VERSION: &str = "1";
 pub const CHAR_FIRMWARE_VERSION: &str = "7b1f0003-3c6a-4a2b-9d61-6c2f4f000001";
 pub const CHAR_MOISTURE_PERCENT: &str = "7b1f0004-3c6a-4a2b-9d61-6c2f4f000001";
 pub const CHAR_RAW_ADC: &str = "7b1f0005-3c6a-4a2b-9d61-6c2f4f000001";
