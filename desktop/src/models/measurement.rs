@@ -31,7 +31,7 @@ impl SensorStatus {
         match self {
             Self::Ok => "OK",
             Self::Dry => "Dry",
-            Self::Wet => "Wet",
+            Self::Wet => "Too wet",
             Self::Disconnected => "Disconnected",
             Self::OutOfRange => "Out of range",
             Self::CalibrationInvalid => "Calibration invalid",

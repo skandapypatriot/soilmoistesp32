@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "soil_math.h"
 
 namespace soilsense {
 
@@ -33,6 +34,22 @@ DeviceSettings Storage::load() {
     s.wetRaw = static_cast<uint16_t>(_prefs.getUShort("wetRaw", kDefaultWetRaw));
     s.dryThresholdPercent = static_cast<uint8_t>(_prefs.getUChar("dryThr", kDefaultDryThresholdPercent));
     s.wetRecoveryPercent = static_cast<uint8_t>(_prefs.getUChar("wetThr", kDefaultWetRecoveryPercent));
+    const bool hasWetThreshold = _prefs.isKey("wetHi");
+    s.wetThresholdPercent = static_cast<uint8_t>(
+        _prefs.getUChar("wetHi", kDefaultWetThresholdPercent));
+    if (!hasWetThreshold &&
+        s.wetRecoveryPercent >= s.wetThresholdPercent &&
+        s.wetRecoveryPercent <= kMaxPercent) {
+        s.wetThresholdPercent = s.wetRecoveryPercent == kMaxPercent
+                                    ? kMaxPercent
+                                    : static_cast<uint8_t>(s.wetRecoveryPercent + 1);
+        if (_prefs.putUChar("wetHi", s.wetThresholdPercent) > 0) {
+            Serial.printf("SETTINGS,source=nvs,result=migrated,wetThreshold=%u\n",
+                          static_cast<unsigned int>(s.wetThresholdPercent));
+        } else {
+            Serial.println("SETTINGS,source=nvs,result=migration_failed");
+        }
+    }
     s.samplingIntervalMs = _prefs.getULong("sampMs", kDefaultSamplingIntervalMs);
     s.sleepIntervalMs = _prefs.getULong("sleepMs", kDefaultSleepIntervalMs);
     s.adcPin = static_cast<uint8_t>(_prefs.getUChar("adcPin", kDefaultAdcPin));
@@ -45,6 +62,7 @@ DeviceSettings Storage::load() {
 
     String err;
     if (!validate(s, err)) {
+        Serial.printf("SETTINGS,source=nvs,result=invalid,reason=%s\n", err.c_str());
         // Fall back to defaults but preserve a safe name.
         DeviceSettings d;
         copyName(d.deviceName, sizeof(d.deviceName), name.length() > 0 ? name : String("SoilSense"));
@@ -56,9 +74,11 @@ DeviceSettings Storage::load() {
 bool Storage::save(const DeviceSettings& settings) {
     String err;
     if (!validate(settings, err)) {
+        Serial.printf("SETTINGS,source=nvs,result=rejected,reason=%s\n", err.c_str());
         return false;
     }
     if (!_started && !begin()) {
+        Serial.println("SETTINGS,source=nvs,result=failed,reason=preferences_unavailable");
         return false;
     }
 
@@ -67,6 +87,7 @@ bool Storage::save(const DeviceSettings& settings) {
     ok = ok && _prefs.putUShort("wetRaw", settings.wetRaw) > 0;
     ok = ok && _prefs.putUChar("dryThr", settings.dryThresholdPercent) >= 0;
     ok = ok && _prefs.putUChar("wetThr", settings.wetRecoveryPercent) >= 0;
+    ok = ok && _prefs.putUChar("wetHi", settings.wetThresholdPercent) >= 0;
     ok = ok && _prefs.putULong("sampMs", settings.samplingIntervalMs) > 0;
     ok = ok && _prefs.putULong("sleepMs", settings.sleepIntervalMs) >= 0;
     ok = ok && _prefs.putUChar("adcPin", settings.adcPin) >= 0;
@@ -75,6 +96,9 @@ bool Storage::save(const DeviceSettings& settings) {
     ok = ok && _prefs.putUChar("lcdAddr", settings.lcdAddress) >= 0;
     ok = ok && _prefs.putBool("lcdEn", settings.lcdEnabled) >= 0;
     ok = ok && _prefs.putString("name", settings.deviceName) > 0;
+    if (!ok) {
+        Serial.println("SETTINGS,source=nvs,result=failed,reason=write_failed");
+    }
     return ok;
 }
 
@@ -104,12 +128,15 @@ bool Storage::validate(const DeviceSettings& settings, String& error) {
         error = "Dry/wet calibration separation too small";
         return false;
     }
-    if (settings.dryThresholdPercent > 100 || settings.wetRecoveryPercent > 100) {
+    if (settings.dryThresholdPercent > 100 || settings.wetRecoveryPercent > 100 ||
+        settings.wetThresholdPercent > 100) {
         error = "Thresholds must be 0-100";
         return false;
     }
-    if (settings.dryThresholdPercent >= settings.wetRecoveryPercent) {
-        error = "Dry threshold must be below recovery threshold";
+    if (!thresholdsValid(settings.dryThresholdPercent,
+                         settings.wetRecoveryPercent,
+                         settings.wetThresholdPercent)) {
+        error = "Thresholds must satisfy dry < recovery < wet";
         return false;
     }
     if (settings.samplingIntervalMs < kMinSamplingIntervalMs ||

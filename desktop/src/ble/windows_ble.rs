@@ -223,6 +223,7 @@ impl Worker {
 
         let devices = Arc::clone(&self.devices);
         let event_tx = self.event_tx.clone();
+        let service_uuid = guid_from_str(protocol::SERVICE_UUID);
         let handler = TypedEventHandler::new(
             move |_watcher: &Option<BluetoothLEAdvertisementWatcher>,
                   args: &Option<BluetoothLEAdvertisementReceivedEventArgs>| {
@@ -234,21 +235,29 @@ impl Worker {
                         .and_then(|a| a.LocalName())
                         .map(|s| s.to_string())
                         .unwrap_or_default();
+                    let has_service_uuid = args
+                        .Advertisement()
+                        .and_then(|advertisement| {
+                            let service_uuids = advertisement.ServiceUuids()?;
+                            let count = service_uuids.Size()?;
+                            Ok((0..count).any(|i| {
+                                service_uuids
+                                    .GetAt(i)
+                                    .map(|uuid| uuid == service_uuid)
+                                    .unwrap_or(false)
+                            }))
+                        })
+                        .unwrap_or(false);
 
-                    // Filter to SoilSense devices by name when name is present.
-                    // Some advertisements may omit the name; keep them if they were previously seen as SoilSense.
+                    // Identify by service UUID so custom or omitted names still work.
+                    // Keep a previously identified device if a later packet omits its UUID.
                     let mut map = devices.lock().unwrap();
                     let dominated = {
                         let existing = map.get(&addr);
-                        let is_soilsense = name.to_lowercase().contains("soilsense")
-                            || existing
-                                .map(|d| d.name.to_lowercase().contains("soilsense"))
-                                .unwrap_or(false);
-                        if !is_soilsense && !name.is_empty() {
-                            return Ok(());
-                        }
-                        // If name is empty and we haven't seen it as SoilSense, skip.
-                        if name.is_empty() && existing.is_none() {
+                        let is_soilsense =
+                            protocol::is_soilsense_advertisement(&name, has_service_uuid)
+                                || existing.is_some();
+                        if !is_soilsense {
                             return Ok(());
                         }
                         let final_name = if name.is_empty() {

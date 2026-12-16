@@ -26,13 +26,20 @@ uint16_t Sensor::readRawAverage() {
     delay(2);
 
     uint32_t sum = 0;
+    uint16_t minRaw = kAdcMax;
+    uint16_t maxRaw = kAdcMin;
     const uint16_t count = kDefaultSampleCount;
     for (uint16_t i = 0; i < count; ++i) {
-        sum += static_cast<uint32_t>(analogRead(_settings->adcPin));
+        const uint16_t sample = static_cast<uint16_t>(analogRead(_settings->adcPin));
+        sum += sample;
+        if (sample < minRaw) minRaw = sample;
+        if (sample > maxRaw) maxRaw = sample;
         delay(kSampleDelayMs);
     }
     const uint16_t avg = static_cast<uint16_t>(sum / count);
     _lastRaw = avg;
+    _lastMinRaw = minRaw;
+    _lastMaxRaw = maxRaw;
 
     _recentRaw[_recentIndex] = avg;
     _recentIndex = static_cast<uint8_t>((_recentIndex + 1) % kSensorStuckSampleCount);
@@ -52,14 +59,13 @@ uint8_t Sensor::rawToPercent(uint16_t raw, uint16_t dryRaw, uint16_t wetRaw) {
 
 bool Sensor::detectDisconnected(uint16_t raw) {
     // Rail-stuck heuristic: probes floating/disconnected often peg near 0 or 4095.
-    if (raw <= kSensorDisconnectedLow || raw >= kSensorDisconnectedHigh) {
-        return true;
-    }
+    bool railCandidate =
+        raw <= kSensorDisconnectedLow || raw >= kSensorDisconnectedHigh;
 
     // Stuck-value heuristic: only flag when readings are identical AND sit at an
     // extreme that is unlikely for a real soil measurement. This avoids false
     // positives when a stable sensor genuinely produces the same averaged value.
-    if (_recentCount >= kSensorStuckSampleCount) {
+    if (!railCandidate && _recentCount >= kSensorStuckSampleCount) {
         bool allSame = true;
         for (uint8_t i = 1; i < _recentCount; ++i) {
             if (_recentRaw[i] != _recentRaw[0]) {
@@ -70,33 +76,11 @@ bool Sensor::detectDisconnected(uint16_t raw) {
         if (allSame) {
             const uint16_t v = _recentRaw[0];
             if (v <= 150 || v >= 3950) {
-                return true;
+                railCandidate = true;
             }
-            // Otherwise treat as suspicious but not definitive; do not flag as disconnected.
         }
     }
-    return false;
-}
-
-SensorStatus Sensor::classify(uint8_t percent,
-                              uint16_t raw,
-                              uint16_t /*dryRaw*/,
-                              uint16_t /*wetRaw*/,
-                              bool calibrationOk,
-                              bool disconnected) {
-    if (!calibrationOk) {
-        return SensorStatus::CalibrationInvalid;
-    }
-    if (raw > kAdcMax) {
-        return SensorStatus::OutOfRange;
-    }
-    if (disconnected) {
-        return SensorStatus::Disconnected;
-    }
-    // Threshold classification is applied by caller with hysteresis context;
-    // this base classification reports Ok for valid readings.
-    (void)percent;
-    return SensorStatus::Ok;
+    return _disconnectDebouncer.update(railCandidate);
 }
 
 Measurement Sensor::read() {
@@ -129,14 +113,21 @@ Measurement Sensor::read() {
         return m;
     }
 
-    // Hysteresis: dry when below dry threshold, wet/recovered when above recovery.
-    // Between thresholds keep previous semantic as "ok" (caller may refine); here we map simply.
-    if (m.moisturePercent <= _settings->dryThresholdPercent) {
-        m.status = SensorStatus::Dry;
-    } else if (m.moisturePercent >= _settings->wetRecoveryPercent) {
-        m.status = SensorStatus::Wet;
-    } else {
-        m.status = SensorStatus::Ok;
+    switch (classifyMoisture(m.moisturePercent,
+                             _settings->dryThresholdPercent,
+                             _settings->wetRecoveryPercent,
+                             _settings->wetThresholdPercent,
+                             _dryLatched)) {
+        case MoistureBand::Dry:
+            m.status = SensorStatus::Dry;
+            break;
+        case MoistureBand::Wet:
+            m.status = SensorStatus::Wet;
+            break;
+        case MoistureBand::Ok:
+        default:
+            m.status = SensorStatus::Ok;
+            break;
     }
 
     m.valid = true;

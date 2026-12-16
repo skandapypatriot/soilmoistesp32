@@ -6,6 +6,7 @@ pub struct DeviceConfig {
     pub wet: u16,
     pub dry_threshold: u8,
     pub wet_recovery: u8,
+    pub wet_threshold: u8,
     pub sampling_interval_ms: u32,
     pub sleep_interval_ms: u32,
     pub lcd_enabled: bool,
@@ -20,6 +21,7 @@ impl Default for DeviceConfig {
             wet: 1400,
             dry_threshold: 30,
             wet_recovery: 40,
+            wet_threshold: 80,
             sampling_interval_ms: 5000,
             sleep_interval_ms: 0,
             lcd_enabled: true,
@@ -41,8 +43,19 @@ impl DeviceConfig {
         if diff < 100 {
             return Err("Dry/wet calibration separation must be at least 100 ADC counts.".into());
         }
+        if self.dry_threshold > 100 || self.wet_recovery > 100 || self.wet_threshold > 100 {
+            return Err("Moisture thresholds must be between 0 and 100%.".into());
+        }
         if self.dry_threshold >= self.wet_recovery {
             return Err("Dry threshold must be lower than wet recovery threshold.".into());
+        }
+        if self.wet_recovery > self.wet_threshold
+            || (self.wet_recovery == self.wet_threshold && self.wet_threshold != 100)
+        {
+            return Err(
+                "Wet recovery must be lower than the too-wet threshold (except when both are 100%)."
+                    .into(),
+            );
         }
         if self.sampling_interval_ms < 1000 || self.sampling_interval_ms > 3_600_000 {
             return Err("Sampling interval must be between 1000 ms and 3600000 ms.".into());
@@ -63,6 +76,7 @@ impl DeviceConfig {
             "wet": self.wet,
             "dryThreshold": self.dry_threshold,
             "wetRecovery": self.wet_recovery,
+            "wetThreshold": self.wet_threshold,
             "samplingIntervalMs": self.sampling_interval_ms,
             "sleepIntervalMs": self.sleep_interval_ms,
             "lcdEnabled": self.lcd_enabled,
@@ -87,6 +101,19 @@ impl DeviceConfig {
         }
         if let Some(x) = v.get("wetRecovery").and_then(|x| x.as_u64()) {
             cfg.wet_recovery = x.min(100) as u8;
+        }
+        let has_wet_threshold = if let Some(x) = v.get("wetThreshold").and_then(|x| x.as_u64()) {
+            cfg.wet_threshold = x.min(100) as u8;
+            true
+        } else {
+            false
+        };
+        if !has_wet_threshold && cfg.wet_recovery >= cfg.wet_threshold {
+            cfg.wet_threshold = if cfg.wet_recovery == 100 {
+                100
+            } else {
+                cfg.wet_recovery + 1
+            };
         }
         if let Some(x) = v.get("samplingIntervalMs").and_then(|x| x.as_u64()) {
             cfg.sampling_interval_ms = x.min(u32::MAX as u64) as u32;
@@ -113,6 +140,7 @@ impl DeviceConfig {
 pub struct AppPreferences {
     pub notifications_enabled: bool,
     pub notify_dry: bool,
+    pub notify_wet: bool,
     pub notify_recovered: bool,
     pub notify_sensor_error: bool,
     pub notify_disconnect: bool,
@@ -128,6 +156,7 @@ impl Default for AppPreferences {
         Self {
             notifications_enabled: true,
             notify_dry: true,
+            notify_wet: true,
             notify_recovered: true,
             notify_sensor_error: true,
             notify_disconnect: true,
@@ -158,13 +187,71 @@ mod tests {
     }
 
     #[test]
+    fn too_wet_threshold_must_follow_recovery_and_stay_within_percent_range() {
+        let c = DeviceConfig {
+            wet_threshold: 40,
+            ..Default::default()
+        };
+        assert!(c.validate().is_err());
+
+        let c = DeviceConfig {
+            wet_threshold: 101,
+            ..Default::default()
+        };
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn maximum_recovery_and_too_wet_threshold_can_share_the_100_percent_boundary() {
+        let c = DeviceConfig {
+            wet_recovery: 100,
+            wet_threshold: 100,
+            ..Default::default()
+        };
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
     fn parse_device_json() {
-        let j = r#"{"dry":3100,"wet":1500,"dryThreshold":25,"wetRecovery":35,"samplingIntervalMs":10000,"sleepIntervalMs":0,"lcdEnabled":true,"lcdAddress":39,"name":"Plant1"}"#;
+        let j = r#"{"dry":3100,"wet":1500,"dryThreshold":25,"wetRecovery":35,"wetThreshold":80,"samplingIntervalMs":10000,"sleepIntervalMs":0,"lcdEnabled":true,"lcdAddress":39,"name":"Plant1"}"#;
         let c = DeviceConfig::from_device_json(j).unwrap();
         assert_eq!(c.dry, 3100);
         assert_eq!(c.wet, 1500);
+        assert_eq!(c.wet_threshold, 80);
         assert_eq!(c.lcd_address, 39);
         assert_eq!(c.name, "Plant1");
+    }
+
+    #[test]
+    fn serialize_upper_threshold_separately_from_wet_calibration_raw() {
+        let value = DeviceConfig::default().to_device_json();
+        assert_eq!(value["wetThreshold"], 80);
+        assert_eq!(value["wet"], 1400);
+    }
+
+    #[test]
+    fn legacy_device_config_uses_default_too_wet_threshold() {
+        let c = DeviceConfig::from_device_json(
+            r#"{"dry":3100,"wet":1500,"dryThreshold":25,"wetRecovery":35}"#,
+        )
+        .unwrap();
+        assert_eq!(c.wet_threshold, 80);
+    }
+
+    #[test]
+    fn legacy_device_config_places_too_wet_threshold_above_recovery() {
+        let c = DeviceConfig::from_device_json(
+            r#"{"dry":3100,"wet":1500,"dryThreshold":25,"wetRecovery":90}"#,
+        )
+        .unwrap();
+        assert_eq!(c.wet_recovery, 90);
+        assert_eq!(c.wet_threshold, 91);
+    }
+
+    #[test]
+    fn legacy_preferences_default_new_wet_alert_on() {
+        let p: AppPreferences = serde_json::from_str(r#"{"notifications_enabled":true}"#).unwrap();
+        assert!(p.notify_wet);
     }
 
     #[test]

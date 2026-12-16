@@ -6,6 +6,7 @@ This document defines the GATT protocol used by the SoilSense ESP32 firmware and
 
 - **Device name prefix**: `SoilSense` (default full name `SoilSense`; configurable)
 - **Advertising**: advertises the SoilSense service UUID
+- **Desktop discovery**: matches the service UUID, so custom or omitted device names do not prevent detection
 - **Protocol version**: `1`
 
 ## Service
@@ -58,6 +59,7 @@ Fields:
   "wet": 1400,
   "dryThreshold": 30,
   "wetRecovery": 40,
+  "wetThreshold": 80,
   "samplingIntervalMs": 5000,
   "sleepIntervalMs": 0,
   "lcdEnabled": true,
@@ -69,6 +71,7 @@ Fields:
 Notes:
 - `lcdAddress` is a decimal number in JSON (39 = 0x27). The desktop app displays it in hex.
 - `name` is 1-23 ASCII characters (`a-zA-Z0-9-_ space`).
+- `dryThreshold` marks soil that needs water; `wetRecovery` is the point at which a dry condition clears; `wetThreshold` marks excessive moisture. These percentages are configurable and are not species-specific.
 
 ## Commands
 

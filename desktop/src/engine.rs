@@ -215,6 +215,7 @@ fn engine_loop(
 fn apply_prefs(notifications: &mut NotificationManager, p: &AppPreferences) {
     notifications.enabled = p.notifications_enabled;
     notifications.notify_dry = p.notify_dry;
+    notifications.notify_wet = p.notify_wet;
     notifications.notify_recovered = p.notify_recovered;
     notifications.notify_sensor_error = p.notify_sensor_error;
     notifications.notify_disconnect = p.notify_disconnect;
@@ -269,6 +270,7 @@ fn notify(shared: &Arc<Mutex<SharedState>>, title: &str, body: &str, kind: Toast
 fn kind_from_notification(kind: NotificationKind) -> ToastKind {
     match kind {
         NotificationKind::Dry => ToastKind::Warning,
+        NotificationKind::Wet => ToastKind::Warning,
         NotificationKind::Recovered => ToastKind::Success,
         NotificationKind::SensorError => ToastKind::Error,
         NotificationKind::Disconnected => ToastKind::Error,
@@ -370,7 +372,9 @@ fn handle_ble_event(
                 merged
             };
 
-            if let Some((kind, msg)) = notifications.evaluate_measurement(merged.status) {
+            if let Some((kind, msg)) =
+                notifications.evaluate_measurement(merged.status, merged.moisture_percent)
+            {
                 notify(shared, "SoilSense", &msg, kind_from_notification(kind));
             }
 
