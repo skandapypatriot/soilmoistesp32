@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationKind {
     Dry,
+    Wet,
     Recovered,
     SensorError,
     Disconnected,
@@ -12,12 +13,14 @@ pub enum NotificationKind {
 #[derive(Debug)]
 pub struct NotificationManager {
     last_dry: Option<Instant>,
+    last_wet: Option<Instant>,
     last_recovered: Option<Instant>,
     last_error: Option<Instant>,
     last_disconnect: Option<Instant>,
     pub cooldown: Duration,
     pub enabled: bool,
     pub notify_dry: bool,
+    pub notify_wet: bool,
     pub notify_recovered: bool,
     pub notify_sensor_error: bool,
     pub notify_disconnect: bool,
@@ -28,12 +31,14 @@ impl Default for NotificationManager {
     fn default() -> Self {
         Self {
             last_dry: None,
+            last_wet: None,
             last_recovered: None,
             last_error: None,
             last_disconnect: None,
             cooldown: Duration::from_secs(300),
             enabled: true,
             notify_dry: true,
+            notify_wet: true,
             notify_recovered: true,
             notify_sensor_error: true,
             notify_disconnect: true,
@@ -50,6 +55,7 @@ impl NotificationManager {
     pub fn evaluate_measurement(
         &mut self,
         status: SensorStatus,
+        moisture_percent: u8,
     ) -> Option<(NotificationKind, String)> {
         if !self.enabled {
             self.last_status = Some(status);
@@ -65,18 +71,38 @@ impl NotificationManager {
                     self.last_dry = Some(now);
                     result = Some((
                         NotificationKind::Dry,
-                        "Soil is too dry. Consider watering your plant.".to_string(),
+                        format!(
+                            "Moisture is {moisture_percent}%, at or below the dry threshold. Check the soil and water if it feels dry."
+                        ),
                     ));
                 }
             }
-            SensorStatus::Wet | SensorStatus::Ok => {
-                // Recovered means we transitioned from Dry to Wet/Ok.
-                let was_dry = matches!(self.last_status, Some(SensorStatus::Dry));
-                if was_dry && self.notify_recovered && self.should_fire(self.last_recovered, now) {
+            SensorStatus::Wet => {
+                if self.notify_wet && self.should_fire(self.last_wet, now) {
+                    self.last_wet = Some(now);
+                    result = Some((
+                        NotificationKind::Wet,
+                        format!(
+                            "Moisture is {moisture_percent}%, at or above the too-wet threshold. Pause watering and check drainage."
+                        ),
+                    ));
+                }
+            }
+            SensorStatus::Ok => {
+                let was_outside_range = matches!(
+                    self.last_status,
+                    Some(SensorStatus::Dry | SensorStatus::Wet)
+                );
+                if was_outside_range
+                    && self.notify_recovered
+                    && self.should_fire(self.last_recovered, now)
+                {
                     self.last_recovered = Some(now);
                     result = Some((
                         NotificationKind::Recovered,
-                        "Soil moisture has recovered.".to_string(),
+                        format!(
+                            "Moisture is now {moisture_percent}% and is no longer flagged dry or too wet."
+                        ),
                     ));
                 }
             }
@@ -86,10 +112,22 @@ impl NotificationManager {
             | SensorStatus::Unknown => {
                 if self.notify_sensor_error && self.should_fire(self.last_error, now) {
                     self.last_error = Some(now);
-                    result = Some((
-                        NotificationKind::SensorError,
-                        format!("Sensor issue detected: {}.", status.label()),
-                    ));
+                    let message = match status {
+                        SensorStatus::Disconnected => {
+                            "Probe appears disconnected. Check its wiring and placement."
+                        }
+                        SensorStatus::OutOfRange => {
+                            "Probe reading is out of range. Check the probe and wiring."
+                        }
+                        SensorStatus::CalibrationInvalid => {
+                            "Calibration is invalid. Set valid dry and wet calibration points."
+                        }
+                        SensorStatus::Unknown => {
+                            "Sensor status is unknown. Refresh the reading and check the probe."
+                        }
+                        _ => unreachable!(),
+                    };
+                    result = Some((NotificationKind::SensorError, message.to_string()));
                 }
             }
         }
@@ -181,21 +219,48 @@ mod tests {
             cooldown: Duration::from_secs(3600),
             ..Default::default()
         };
-        let first = n.evaluate_measurement(SensorStatus::Dry);
-        assert!(first.is_some());
-        let second = n.evaluate_measurement(SensorStatus::Dry);
+        let first = n.evaluate_measurement(SensorStatus::Dry, 18);
+        let (kind, message) = first.unwrap();
+        assert_eq!(kind, NotificationKind::Dry);
+        assert!(message.contains("18%"));
+        assert!(message.contains("water if it feels dry"));
+        let second = n.evaluate_measurement(SensorStatus::Dry, 18);
         assert!(second.is_none());
     }
 
     #[test]
-    fn recovery_after_dry() {
+    fn too_wet_alert_includes_current_moisture() {
+        let mut n = NotificationManager::default();
+        let (kind, message) = n.evaluate_measurement(SensorStatus::Wet, 91).unwrap();
+        assert_eq!(kind, NotificationKind::Wet);
+        assert!(message.contains("91%"));
+        assert!(message.contains("too-wet threshold"));
+    }
+
+    #[test]
+    fn recovery_after_dry_or_too_wet() {
         let mut n = NotificationManager {
             cooldown: Duration::from_secs(0),
             ..Default::default()
         };
-        let _ = n.evaluate_measurement(SensorStatus::Dry);
-        let rec = n.evaluate_measurement(SensorStatus::Wet);
+        let _ = n.evaluate_measurement(SensorStatus::Dry, 18);
+        let rec = n.evaluate_measurement(SensorStatus::Ok, 42);
         assert!(rec.is_some());
         assert_eq!(rec.unwrap().0, NotificationKind::Recovered);
+
+        let _ = n.evaluate_measurement(SensorStatus::Wet, 90);
+        let rec = n.evaluate_measurement(SensorStatus::Ok, 75);
+        assert_eq!(rec.unwrap().0, NotificationKind::Recovered);
+    }
+
+    #[test]
+    fn sensor_fault_copy_does_not_read_like_a_moisture_alert() {
+        let mut n = NotificationManager::default();
+        let (kind, message) = n
+            .evaluate_measurement(SensorStatus::Disconnected, 0)
+            .unwrap();
+        assert_eq!(kind, NotificationKind::SensorError);
+        assert!(message.contains("Probe appears disconnected"));
+        assert!(!message.contains("0%"));
     }
 }

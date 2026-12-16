@@ -27,6 +27,10 @@ pub const CMD_SET_DRY_HERE: &str = "set_dry_here";
 pub const CMD_SET_WET_HERE: &str = "set_wet_here";
 pub const CMD_REBOOT: &str = "reboot";
 
+pub fn is_soilsense_advertisement(name: &str, has_service_uuid: bool) -> bool {
+    has_service_uuid || name.to_ascii_lowercase().contains("soilsense")
+}
+
 pub fn parse_u8_payload(bytes: &[u8]) -> Result<u8, String> {
     if bytes.len() != 1 {
         return Err(format!("expected 1 byte, got {}", bytes.len()));
@@ -78,5 +82,12 @@ mod tests {
             0x12345678
         );
         assert_eq!(encode_u32_le(5000), vec![0x88, 0x13, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn identify_devices_by_service_uuid_or_legacy_name() {
+        assert!(is_soilsense_advertisement("Plant Monitor", true));
+        assert!(is_soilsense_advertisement("SoilSense ESP32", false));
+        assert!(!is_soilsense_advertisement("Plant Monitor", false));
     }
 }

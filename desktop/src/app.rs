@@ -60,6 +60,7 @@ pub struct SoilSenseApp {
     // Settings inputs
     cfg_dry_threshold: u8,
     cfg_wet_recovery: u8,
+    cfg_wet_threshold: u8,
     cfg_sampling_ms: u32,
     cfg_sleep_ms: u32,
     cfg_lcd_enabled: bool,
@@ -109,6 +110,7 @@ impl SoilSenseApp {
             wet_input: "1400".to_string(),
             cfg_dry_threshold: 30,
             cfg_wet_recovery: 40,
+            cfg_wet_threshold: 80,
             cfg_sampling_ms: 5000,
             cfg_sleep_ms: 0,
             cfg_lcd_enabled: true,
@@ -160,6 +162,7 @@ impl SoilSenseApp {
         self.wet_input = c.wet.to_string();
         self.cfg_dry_threshold = c.dry_threshold;
         self.cfg_wet_recovery = c.wet_recovery;
+        self.cfg_wet_threshold = c.wet_threshold;
         self.cfg_sampling_ms = c.sampling_interval_ms;
         self.cfg_sleep_ms = c.sleep_interval_ms;
         self.cfg_lcd_enabled = c.lcd_enabled;
@@ -488,6 +491,11 @@ impl SoilSenseApp {
                     });
                 });
             }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            self.ui_soil_care_summary(ui, connected);
         });
 
         ui.add_space(10.0);
@@ -509,6 +517,68 @@ impl SoilSenseApp {
                 .map(|m| m.moisture_percent)
                 .collect();
             widgets::sparkline(ui, &vals, 118.0, c1, c2, has_data);
+        });
+    }
+
+    fn ui_soil_care_summary(&self, ui: &mut Ui, connected: bool) {
+        let measurement = self.measurement.as_ref();
+        let (badge, color, advice) = match measurement {
+            None if connected => (
+                "WAITING",
+                CYAN,
+                "The device is connected; waiting for its next reading.",
+            ),
+            None => (
+                "NEXT STEP",
+                SLATE,
+                "Connect to SoilSense to get moisture guidance.",
+            ),
+            Some(m) if m.status == SensorStatus::Disconnected => (
+                "SENSOR CHECK",
+                CORAL,
+                "Check the probe wiring and placement, then wait for a fresh reading.",
+            ),
+            Some(m) if m.status == SensorStatus::OutOfRange => (
+                "SENSOR CHECK",
+                CORAL,
+                "Check the probe and wiring; recalibrate if readings remain out of range.",
+            ),
+            Some(m) if m.status == SensorStatus::CalibrationInvalid => (
+                "SENSOR CHECK",
+                CORAL,
+                "Set valid dry and wet calibration points in the Calibration tab.",
+            ),
+            Some(m) if m.status == SensorStatus::Unknown => (
+                "SENSOR CHECK",
+                CORAL,
+                "Refresh or reconnect the device, then check the probe if this continues.",
+            ),
+            Some(m) if !m.valid => (
+                "SENSOR CHECK",
+                CORAL,
+                "Check the probe and calibration before acting on this reading.",
+            ),
+            Some(m) if m.status == SensorStatus::Dry => {
+                ("CARE TIP", AMBER, "Check the soil; water if it feels dry.")
+            }
+            Some(m) if m.status == SensorStatus::Wet => {
+                ("CARE TIP", CORAL, "Pause watering and check drainage.")
+            }
+            Some(_) => (
+                "CARE TIP",
+                TEAL,
+                "No action is suggested by the current thresholds; keep monitoring.",
+            ),
+        };
+        let advice = if !connected && measurement.is_some() {
+            format!("Device is disconnected; reconnect for a fresh reading. {advice}")
+        } else {
+            advice.to_string()
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            widgets::badge(ui, badge, color);
+            ui.label(RichText::new(advice).size(12.0).color(MUTED));
         });
     }
 
@@ -563,7 +633,15 @@ impl SoilSenseApp {
             ],
             Stroke::new(2.0_f32, AMBER),
         );
-        ui.horizontal(|ui| {
+        let wet_marker_x = rect.left() + rect.width() * (self.config.wet_threshold as f32 / 100.0);
+        ui.painter().line_segment(
+            [
+                Pos2::new(wet_marker_x, rect.top() - 3.0),
+                Pos2::new(wet_marker_x, rect.bottom() + 3.0),
+            ],
+            Stroke::new(2.0_f32, CORAL),
+        );
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("Dry threshold {}%", self.config.dry_threshold))
                     .size(10.5)
@@ -573,6 +651,11 @@ impl SoilSenseApp {
                 RichText::new(format!("Recovery {}%", self.config.wet_recovery))
                     .size(10.5)
                     .color(TEAL),
+            );
+            ui.label(
+                RichText::new(format!("Too wet {}%", self.config.wet_threshold))
+                    .size(10.5)
+                    .color(CORAL),
             );
         });
 
@@ -841,7 +924,19 @@ impl SoilSenseApp {
                 );
             });
             ui.label(
-                RichText::new("Marks the soil as recovered once moisture reaches this value (must be above the dry threshold).")
+                RichText::new("Dry conditions clear once moisture reaches this value; keep it above the dry threshold and below the too-wet threshold.")
+                    .size(10.5)
+                    .color(DIM),
+            );
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Too-wet threshold").size(12.5).color(MUTED));
+                ui.add(
+                    egui::Slider::new(&mut self.cfg_wet_threshold, 0..=100).suffix("%"),
+                );
+            });
+            ui.label(
+                RichText::new("Raises a too-wet alert when moisture is at or above this value; keep it above the recovery threshold.")
                     .size(10.5)
                     .color(DIM),
             );
@@ -929,11 +1024,12 @@ impl SoilSenseApp {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "Device reports: dry={}, wet={}, dryThreshold={}%, wetRecovery={}%, sampling={} ms, sleep={} ms, LCD {} at 0x{:02X}.",
+                    "Device reports: dry raw={}, wet raw={}, dryThreshold={}%, wetRecovery={}%, wetThreshold={}%, sampling={} ms, sleep={} ms, LCD {} at 0x{:02X}.",
                     self.config.dry,
                     self.config.wet,
                     self.config.dry_threshold,
                     self.config.wet_recovery,
+                    self.config.wet_threshold,
                     self.config.sampling_interval_ms,
                     self.config.sleep_interval_ms,
                     if self.config.lcd_enabled { "on" } else { "off" },
@@ -960,6 +1056,7 @@ impl SoilSenseApp {
             ui.add_enabled_ui(self.prefs.notifications_enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     changed |= ui.checkbox(&mut self.prefs.notify_dry, "Soil too dry").changed();
+                    changed |= ui.checkbox(&mut self.prefs.notify_wet, "Soil too wet").changed();
                     changed |= ui
                         .checkbox(&mut self.prefs.notify_recovered, "Recovered")
                         .changed();
@@ -1015,6 +1112,7 @@ impl SoilSenseApp {
         let mut cfg = self.config.clone();
         cfg.dry_threshold = self.cfg_dry_threshold;
         cfg.wet_recovery = self.cfg_wet_recovery;
+        cfg.wet_threshold = self.cfg_wet_threshold;
         cfg.sampling_interval_ms = self.cfg_sampling_ms;
         cfg.sleep_interval_ms = self.cfg_sleep_ms;
         cfg.lcd_enabled = self.cfg_lcd_enabled;
@@ -1261,8 +1359,9 @@ impl eframe::App for SoilSenseApp {
 
 fn status_color(status: SensorStatus) -> Color32 {
     match status {
-        SensorStatus::Ok | SensorStatus::Wet => TEAL,
+        SensorStatus::Ok => TEAL,
         SensorStatus::Dry => AMBER,
+        SensorStatus::Wet => CORAL,
         SensorStatus::Disconnected
         | SensorStatus::OutOfRange
         | SensorStatus::CalibrationInvalid
@@ -1272,8 +1371,9 @@ fn status_color(status: SensorStatus) -> Color32 {
 
 fn gauge_colors(status: Option<SensorStatus>) -> (Color32, Color32) {
     match status {
-        Some(SensorStatus::Ok) | Some(SensorStatus::Wet) => (TEAL, CYAN),
+        Some(SensorStatus::Ok) => (TEAL, CYAN),
         Some(SensorStatus::Dry) => (AMBER, CORAL),
+        Some(SensorStatus::Wet) => (CORAL, PINK),
         Some(SensorStatus::Disconnected)
         | Some(SensorStatus::OutOfRange)
         | Some(SensorStatus::CalibrationInvalid) => (CORAL, PINK),
