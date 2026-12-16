@@ -9,14 +9,39 @@ namespace soilsense {
 
 namespace {
 
+static void logSettingsChange(const char* source, const DeviceSettings& settings) {
+    Serial.printf(
+        "SETTINGS,source=%s,result=accepted,dryRaw=%u,wetRaw=%u,dryThreshold=%u,"
+        "wetRecovery=%u,wetThreshold=%u,adcPin=%u,samplingMs=%lu,sleepMs=%lu,"
+        "lcdEnabled=%u,lcdAddress=0x%02X,name=%s\n",
+        source,
+        static_cast<unsigned int>(settings.dryRaw),
+        static_cast<unsigned int>(settings.wetRaw),
+        static_cast<unsigned int>(settings.dryThresholdPercent),
+        static_cast<unsigned int>(settings.wetRecoveryPercent),
+        static_cast<unsigned int>(settings.wetThresholdPercent),
+        static_cast<unsigned int>(settings.adcPin),
+        static_cast<unsigned long>(settings.samplingIntervalMs),
+        static_cast<unsigned long>(settings.sleepIntervalMs),
+        static_cast<unsigned int>(settings.lcdEnabled ? 1 : 0),
+        static_cast<unsigned int>(settings.lcdAddress),
+        settings.deviceName);
+}
+
+static void logSettingsRejected(const char* source, const char* reason) {
+    Serial.printf("SETTINGS,source=%s,result=rejected,reason=%s\n", source, reason);
+}
+
 class ServerCallbacks : public NimBLEServerCallbacks {
 public:
     explicit ServerCallbacks(BleManager* mgr) : _mgr(mgr) {}
     void onConnect(NimBLEServer* /*pServer*/) override {
         // Keep advertising stopped while connected (single-client simple model).
+        Serial.println("BLE,event=connected");
     }
     void onDisconnect(NimBLEServer* /*pServer*/) override {
         // Resume advertising so desktop app can reconnect.
+        Serial.println("BLE,event=disconnected");
         NimBLEDevice::startAdvertising();
     }
 private:
@@ -33,7 +58,9 @@ static bool readJsonUint16(const String& body, const char* key, uint16_t& out) {
     int end = idx;
     while (end < (int)body.length() && isDigit(body[end])) end++;
     if (end == idx) return false;
-    out = static_cast<uint16_t>(body.substring(idx, end).toInt());
+    const long value = body.substring(idx, end).toInt();
+    if (value < 0 || value > 65535L) return false;
+    out = static_cast<uint16_t>(value);
     return true;
 }
 
@@ -89,14 +116,21 @@ public:
         uint16_t wet = _ctx->settings->wetRaw;
         bool gotDry = readJsonUint16(v, "dry", dry);
         bool gotWet = readJsonUint16(v, "wet", wet);
-        if (!gotDry || !gotWet) return;
+        if (!gotDry || !gotWet) {
+            logSettingsRejected("calibration", "missing_or_invalid_field");
+            return;
+        }
         DeviceSettings next = *_ctx->settings;
         next.dryRaw = dry;
         next.wetRaw = wet;
         String err;
-        if (!Storage::validate(next, err)) return;
+        if (!Storage::validate(next, err)) {
+            logSettingsRejected("calibration", err.c_str());
+            return;
+        }
         *_ctx->settings = next;
         *_ctx->settingsDirty = true;
+        logSettingsChange("calibration", next);
     }
 private:
     BleCallbacksContext* _ctx;
@@ -108,16 +142,30 @@ public:
     void onWrite(NimBLECharacteristic* c) override {
         String v = c->getValue();
         uint8_t dryT = _ctx->settings->dryThresholdPercent;
-        uint8_t wetT = _ctx->settings->wetRecoveryPercent;
-        if (!readJsonUint8(v, "dryThreshold", dryT)) return;
-        if (!readJsonUint8(v, "wetRecovery", wetT)) return;
+        uint8_t recoveryT = _ctx->settings->wetRecoveryPercent;
+        uint8_t wetT = _ctx->settings->wetThresholdPercent;
+        if (!readJsonUint8(v, "dryThreshold", dryT) ||
+            !readJsonUint8(v, "wetRecovery", recoveryT)) {
+            logSettingsRejected("thresholds", "missing_or_invalid_field");
+            return;
+        }
+        const bool hasWetThreshold = v.indexOf("\"wetThreshold\":") >= 0;
+        if (hasWetThreshold && !readJsonUint8(v, "wetThreshold", wetT)) {
+            logSettingsRejected("thresholds", "invalid_wetThreshold");
+            return;
+        }
         DeviceSettings next = *_ctx->settings;
         next.dryThresholdPercent = dryT;
-        next.wetRecoveryPercent = wetT;
+        next.wetRecoveryPercent = recoveryT;
+        next.wetThresholdPercent = wetT;
         String err;
-        if (!Storage::validate(next, err)) return;
+        if (!Storage::validate(next, err)) {
+            logSettingsRejected("thresholds", err.c_str());
+            return;
+        }
         *_ctx->settings = next;
         *_ctx->settingsDirty = true;
+        logSettingsChange("thresholds", next);
     }
 private:
     BleCallbacksContext* _ctx;
@@ -134,9 +182,13 @@ public:
             DeviceSettings next = *_ctx->settings;
             next.samplingIntervalMs = ms;
             String err;
-            if (!Storage::validate(next, err)) return;
+            if (!Storage::validate(next, err)) {
+                logSettingsRejected("sampling", err.c_str());
+                return;
+            }
             *_ctx->settings = next;
             *_ctx->settingsDirty = true;
+            logSettingsChange("sampling", next);
             return;
         }
         // Also accept JSON {"samplingIntervalMs":N}
@@ -146,9 +198,15 @@ public:
             DeviceSettings next = *_ctx->settings;
             next.samplingIntervalMs = ms;
             String err;
-            if (!Storage::validate(next, err)) return;
+            if (!Storage::validate(next, err)) {
+                logSettingsRejected("sampling", err.c_str());
+                return;
+            }
             *_ctx->settings = next;
             *_ctx->settingsDirty = true;
+            logSettingsChange("sampling", next);
+        } else {
+            logSettingsRejected("sampling", "missing_or_invalid_field");
         }
     }
 private:
@@ -166,9 +224,13 @@ public:
             DeviceSettings next = *_ctx->settings;
             next.sleepIntervalMs = ms;
             String err;
-            if (!Storage::validate(next, err)) return;
+            if (!Storage::validate(next, err)) {
+                logSettingsRejected("sleep", err.c_str());
+                return;
+            }
             *_ctx->settings = next;
             *_ctx->settingsDirty = true;
+            logSettingsChange("sleep", next);
             return;
         }
         String s = String(v.c_str());
@@ -177,9 +239,15 @@ public:
             DeviceSettings next = *_ctx->settings;
             next.sleepIntervalMs = ms;
             String err;
-            if (!Storage::validate(next, err)) return;
+            if (!Storage::validate(next, err)) {
+                logSettingsRejected("sleep", err.c_str());
+                return;
+            }
             *_ctx->settings = next;
             *_ctx->settingsDirty = true;
+            logSettingsChange("sleep", next);
+        } else {
+            logSettingsRejected("sleep", "missing_or_invalid_field");
         }
     }
 private:
@@ -197,24 +265,88 @@ public:
         uint32_t u32 = 0;
         bool b = false;
         String name;
-        if (readJsonUint16(v, "dry", u16)) next.dryRaw = u16;
-        if (readJsonUint16(v, "wet", u16)) next.wetRaw = u16;
-        if (readJsonUint8(v, "dryThreshold", u8)) next.dryThresholdPercent = u8;
-        if (readJsonUint8(v, "wetRecovery", u8)) next.wetRecoveryPercent = u8;
-        if (readJsonUint32(v, "samplingIntervalMs", u32)) next.samplingIntervalMs = u32;
-        if (readJsonUint32(v, "sleepIntervalMs", u32)) next.sleepIntervalMs = u32;
-        if (readJsonBool(v, "lcdEnabled", b)) next.lcdEnabled = b;
-        if (readJsonString(v, "name", name) && name.length() > 0 && name.length() < sizeof(next.deviceName)) {
+        if (v.indexOf("\"dry\":") >= 0) {
+            if (!readJsonUint16(v, "dry", u16)) {
+                logSettingsRejected("config", "invalid_dry");
+                return;
+            }
+            next.dryRaw = u16;
+        }
+        if (v.indexOf("\"wet\":") >= 0) {
+            if (!readJsonUint16(v, "wet", u16)) {
+                logSettingsRejected("config", "invalid_wet");
+                return;
+            }
+            next.wetRaw = u16;
+        }
+        if (v.indexOf("\"dryThreshold\":") >= 0) {
+            if (!readJsonUint8(v, "dryThreshold", u8)) {
+                logSettingsRejected("config", "invalid_dryThreshold");
+                return;
+            }
+            next.dryThresholdPercent = u8;
+        }
+        if (v.indexOf("\"wetRecovery\":") >= 0) {
+            if (!readJsonUint8(v, "wetRecovery", u8)) {
+                logSettingsRejected("config", "invalid_wetRecovery");
+                return;
+            }
+            next.wetRecoveryPercent = u8;
+        }
+        if (v.indexOf("\"wetThreshold\":") >= 0) {
+            if (!readJsonUint8(v, "wetThreshold", u8)) {
+                logSettingsRejected("config", "invalid_wetThreshold");
+                return;
+            }
+            next.wetThresholdPercent = u8;
+        }
+        if (v.indexOf("\"samplingIntervalMs\":") >= 0) {
+            if (!readJsonUint32(v, "samplingIntervalMs", u32)) {
+                logSettingsRejected("config", "invalid_samplingIntervalMs");
+                return;
+            }
+            next.samplingIntervalMs = u32;
+        }
+        if (v.indexOf("\"sleepIntervalMs\":") >= 0) {
+            if (!readJsonUint32(v, "sleepIntervalMs", u32)) {
+                logSettingsRejected("config", "invalid_sleepIntervalMs");
+                return;
+            }
+            next.sleepIntervalMs = u32;
+        }
+        if (v.indexOf("\"lcdEnabled\":") >= 0) {
+            if (!readJsonBool(v, "lcdEnabled", b)) {
+                logSettingsRejected("config", "invalid_lcdEnabled");
+                return;
+            }
+            next.lcdEnabled = b;
+        }
+        if (v.indexOf("\"name\":") >= 0) {
+            if (!readJsonString(v, "name", name) || name.length() == 0 ||
+                name.length() >= sizeof(next.deviceName)) {
+                logSettingsRejected("config", "invalid_name");
+                return;
+            }
             memset(next.deviceName, 0, sizeof(next.deviceName));
             strncpy(next.deviceName, name.c_str(), sizeof(next.deviceName) - 1);
         }
         // LCD address as hex or decimal in JSON number field "lcdAddress"
-        if (readJsonUint16(v, "lcdAddress", u16) && u16 <= 0x7F) next.lcdAddress = static_cast<uint8_t>(u16);
+        if (v.indexOf("\"lcdAddress\":") >= 0) {
+            if (!readJsonUint16(v, "lcdAddress", u16) || u16 > 0x7F) {
+                logSettingsRejected("config", "invalid_lcdAddress");
+                return;
+            }
+            next.lcdAddress = static_cast<uint8_t>(u16);
+        }
 
         String err;
-        if (!Storage::validate(next, err)) return;
+        if (!Storage::validate(next, err)) {
+            logSettingsRejected("config", err.c_str());
+            return;
+        }
         *_ctx->settings = next;
         *_ctx->settingsDirty = true;
+        logSettingsChange("config", next);
     }
 private:
     BleCallbacksContext* _ctx;
@@ -342,6 +474,7 @@ String BleManager::makeConfigJson(const DeviceSettings& s) {
     j += "\"wet\":" + String(s.wetRaw) + ",";
     j += "\"dryThreshold\":" + String(s.dryThresholdPercent) + ",";
     j += "\"wetRecovery\":" + String(s.wetRecoveryPercent) + ",";
+    j += "\"wetThreshold\":" + String(s.wetThresholdPercent) + ",";
     j += "\"samplingIntervalMs\":" + String(s.samplingIntervalMs) + ",";
     j += "\"sleepIntervalMs\":" + String(s.sleepIntervalMs) + ",";
     j += "\"lcdEnabled\":" + String(s.lcdEnabled ? "true" : "false") + ",";
@@ -358,7 +491,8 @@ void BleManager::refreshConfigCharacteristics(const DeviceSettings& settings) {
     _calibrationChar->setValue(cal);
 
     String thr = "{\"dryThreshold\":" + String(settings.dryThresholdPercent) +
-                 ",\"wetRecovery\":" + String(settings.wetRecoveryPercent) + "}";
+                 ",\"wetRecovery\":" + String(settings.wetRecoveryPercent) +
+                 ",\"wetThreshold\":" + String(settings.wetThresholdPercent) + "}";
     _thresholdsChar->setValue(thr);
 
     uint32_t samp = settings.samplingIntervalMs;
@@ -402,6 +536,10 @@ void BleManager::notifyMeasurement(const Measurement& measurement) {
 
     _measurementChar->setValue(status);
     _measurementChar->notify();
+    Serial.printf("BLE,event=measurement_notify,status=%s,moisture=%u,raw=%u\n",
+                  sensorStatusToString(measurement.status),
+                  static_cast<unsigned int>(measurement.moisturePercent),
+                  static_cast<unsigned int>(measurement.rawAdc));
 }
 
 bool BleManager::isConnected() const {

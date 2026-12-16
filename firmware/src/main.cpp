@@ -21,6 +21,24 @@ static String g_lastCommand;
 static uint32_t g_lastSampleMs = 0;
 static bool g_lastConnected = false;
 
+static void logSettings(const char* event, const DeviceSettings& settings) {
+    Serial.printf(
+        "%s,dryRaw=%u,wetRaw=%u,dryThreshold=%u,wetRecovery=%u,wetThreshold=%u,"
+        "adcPin=%u,samplingMs=%lu,sleepMs=%lu,lcdEnabled=%u,lcdAddress=0x%02X,name=%s\n",
+        event,
+        static_cast<unsigned int>(settings.dryRaw),
+        static_cast<unsigned int>(settings.wetRaw),
+        static_cast<unsigned int>(settings.dryThresholdPercent),
+        static_cast<unsigned int>(settings.wetRecoveryPercent),
+        static_cast<unsigned int>(settings.wetThresholdPercent),
+        static_cast<unsigned int>(settings.adcPin),
+        static_cast<unsigned long>(settings.samplingIntervalMs),
+        static_cast<unsigned long>(settings.sleepIntervalMs),
+        settings.lcdEnabled ? 1 : 0,
+        static_cast<unsigned int>(settings.lcdAddress),
+        settings.deviceName);
+}
+
 static void applySettingsSideEffects() {
     g_sensor.updateSettings(g_settings);
     g_display.setEnabled(g_settings.lcdEnabled);
@@ -28,6 +46,24 @@ static void applySettingsSideEffects() {
 
 static void takeMeasurementAndPublish(bool forceNotify) {
     g_latest = g_sensor.read();
+    Serial.printf(
+        "SAMPLE,ms=%lu,pin=%u,raw=%u,rawMin=%u,rawMax=%u,spread=%u,"
+        "pct=%u,status=%s,valid=%u,"
+        "dryRaw=%u,wetRaw=%u,dryThreshold=%u,wetRecovery=%u,wetThreshold=%u\n",
+        static_cast<unsigned long>(g_latest.timestampMs),
+        static_cast<unsigned int>(g_settings.adcPin),
+        static_cast<unsigned int>(g_latest.rawAdc),
+        static_cast<unsigned int>(g_sensor.lastMinRaw()),
+        static_cast<unsigned int>(g_sensor.lastMaxRaw()),
+        static_cast<unsigned int>(g_sensor.lastMaxRaw() - g_sensor.lastMinRaw()),
+        static_cast<unsigned int>(g_latest.moisturePercent),
+        sensorStatusToString(g_latest.status),
+        g_latest.valid ? 1 : 0,
+        static_cast<unsigned int>(g_settings.dryRaw),
+        static_cast<unsigned int>(g_settings.wetRaw),
+        static_cast<unsigned int>(g_settings.dryThresholdPercent),
+        static_cast<unsigned int>(g_settings.wetRecoveryPercent),
+        static_cast<unsigned int>(g_settings.wetThresholdPercent));
     g_ble.update(g_latest, g_settings);
 
     const bool connected = g_ble.isConnected();
@@ -52,20 +88,29 @@ static void takeMeasurementAndPublish(bool forceNotify) {
 
 static void handleCommand(const String& cmd) {
     if (cmd == "ping") {
+        Serial.println("COMMAND,name=ping,result=ok");
         return;
     } else if (cmd == "reread_sensor") {
+        Serial.println("COMMAND,name=reread_sensor,result=ok");
         takeMeasurementAndPublish(true);
     } else if (cmd == "save_settings") {
         if (g_storage.save(g_settings)) {
             g_settingsDirty = false;
             g_ble.update(g_latest, g_settings);
+            Serial.println("COMMAND,name=save_settings,result=ok");
+        } else {
+            Serial.println("COMMAND,name=save_settings,result=failed");
         }
     } else if (cmd == "reset_defaults") {
         if (g_storage.resetToDefaults()) {
             g_settings = g_storage.load();
             g_settingsDirty = false;
             applySettingsSideEffects();
+            logSettings("SETTINGS,source=reset_defaults", g_settings);
+            Serial.println("COMMAND,name=reset_defaults,result=ok");
             takeMeasurementAndPublish(true);
+        } else {
+            Serial.println("COMMAND,name=reset_defaults,result=failed");
         }
     } else if (cmd == "set_dry_here") {
         uint16_t raw = g_sensor.lastRaw();
@@ -77,6 +122,11 @@ static void handleCommand(const String& cmd) {
             g_settings = next;
             g_settingsDirty = true;
             g_ble.update(g_latest, g_settings);
+            logSettings("SETTINGS,source=set_dry_here", g_settings);
+            Serial.printf("COMMAND,name=set_dry_here,result=ok,raw=%u\n",
+                          static_cast<unsigned int>(raw));
+        } else {
+            Serial.printf("COMMAND,name=set_dry_here,result=rejected,reason=%s\n", err.c_str());
         }
     } else if (cmd == "set_wet_here") {
         uint16_t raw = g_sensor.lastRaw();
@@ -88,15 +138,23 @@ static void handleCommand(const String& cmd) {
             g_settings = next;
             g_settingsDirty = true;
             g_ble.update(g_latest, g_settings);
+            logSettings("SETTINGS,source=set_wet_here", g_settings);
+            Serial.printf("COMMAND,name=set_wet_here,result=ok,raw=%u\n",
+                          static_cast<unsigned int>(raw));
+        } else {
+            Serial.printf("COMMAND,name=set_wet_here,result=rejected,reason=%s\n", err.c_str());
         }
     } else if (cmd == "reboot") {
         if (g_settingsDirty) {
-            g_storage.save(g_settings);
+            const bool saved = g_storage.save(g_settings);
+            Serial.printf("COMMAND,name=reboot,saveDirty=%u\n", saved ? 1 : 0);
         }
+        Serial.println("COMMAND,name=reboot,result=ok");
         delay(100);
         ESP.restart();
+    } else {
+        Serial.println("COMMAND,name=unknown,result=ignored");
     }
-    // Unknown commands are ignored (no crash).
 }
 
 void setup() {
@@ -109,6 +167,7 @@ void setup() {
         Serial.println("WARN: NVS init failed, using defaults");
     }
     g_settings = g_storage.load();
+    logSettings("BOOT_SETTINGS", g_settings);
 
     g_sensor.begin();
     g_display.begin();
@@ -157,6 +216,9 @@ void loop() {
         if (g_settingsDirty) {
             if (g_storage.save(g_settings)) {
                 g_settingsDirty = false;
+                Serial.println("SETTINGS,source=autosave,result=ok");
+            } else {
+                Serial.println("SETTINGS,source=autosave,result=failed");
             }
         }
     }

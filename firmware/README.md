@@ -42,6 +42,9 @@ Defaults are in `include/config.h`. Key defaults:
 - Sleep interval: 0 ms (disabled)
 
 Calibration and settings can be updated over BLE from the desktop app and are saved to NVS.
+Dry/wet calibration values are raw ADC endpoints. The separate moisture thresholds mark dry soil, clear a dry condition, and flag excessive moisture; they are percentages and are not species-specific.
+
+The serial monitor reports the active sensor configuration and each completed measurement, including raw ADC, calculated moisture, validity, and status. Use these records to distinguish unstable readings, calibration issues, and a disconnected probe.
 
 ## Notes
 

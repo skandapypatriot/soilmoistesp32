@@ -37,7 +37,8 @@ static constexpr uint16_t kAdcMax = 4095;
 
 // Thresholds (moisture percent)
 static constexpr uint8_t kDefaultDryThresholdPercent = 30;
-static constexpr uint8_t kDefaultWetRecoveryPercent = 40; // hysteresis / recovery
+static constexpr uint8_t kDefaultWetRecoveryPercent = 40;
+static constexpr uint8_t kDefaultWetThresholdPercent = 80;
 static constexpr uint8_t kMinPercent = 0;
 static constexpr uint8_t kMaxPercent = 100;
 
@@ -66,6 +67,7 @@ struct DeviceSettings {
     uint16_t wetRaw = kDefaultWetRaw;
     uint8_t dryThresholdPercent = kDefaultDryThresholdPercent;
     uint8_t wetRecoveryPercent = kDefaultWetRecoveryPercent;
+    uint8_t wetThresholdPercent = kDefaultWetThresholdPercent;
     uint32_t samplingIntervalMs = kDefaultSamplingIntervalMs;
     uint32_t sleepIntervalMs = kDefaultSleepIntervalMs;
     uint8_t adcPin = kDefaultAdcPin;
