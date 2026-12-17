@@ -1,12 +1,11 @@
 //! Non-Windows stub for the BLE backend.
-#![allow(dead_code)]
 //!
 //! The SoilSense desktop app is a Windows-native BLE client. This stub exists so
 //! the project structure compiles on non-Windows hosts for basic checks (fmt/clippy/tests
 //! of platform-independent code). Real BLE functionality is only available on Windows.
 
-use crate::models::measurement::Measurement;
-use crate::models::settings::DeviceConfig;
+use crate::storage::config::DeviceConfig;
+use crate::telemetry::reading::Reading;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 #[derive(Debug, Clone)]
@@ -22,6 +21,7 @@ pub enum ConnectionState {
     Scanning,
     Connecting,
     Connected,
+    Reconnecting,
     Error(String),
 }
 
@@ -29,7 +29,7 @@ pub enum ConnectionState {
 pub enum BleEvent {
     State(ConnectionState),
     Devices(Vec<DiscoveredDevice>),
-    Measurement(Measurement),
+    Measurement(Reading),
     Config(DeviceConfig),
     FirmwareVersion(String),
     Info(String),

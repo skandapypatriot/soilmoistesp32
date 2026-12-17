@@ -1,25 +1,20 @@
-use crate::ble::protocol;
-use crate::ble::{ConnectionState, DiscoveredDevice};
-use crate::engine::{EngineHandle, Toast, UiCommand};
-use crate::models::measurement::{Measurement, SensorStatus};
-use crate::models::settings::{AppPreferences, DeviceConfig};
-use crate::storage::local_store::LocalStore;
-use crate::ui::theme::{self, *};
-use crate::ui::widgets::{self, TOAST_LIFETIME_SECS};
+//! Main window: header bar, node sidebar, and the telemetry workspace
+//! (gauge, thresholds, trend chart, stat strip, device configuration).
 
-use eframe::egui::{
-    self, vec2, Align, Align2, Color32, Frame, Layout, Margin, Pos2, RichText, ScrollArea, Sense,
-    Stroke, Ui,
-};
+use crate::ble::{protocol, ConnectionState};
+use crate::engine::{EngineHandle, Toast, UiCommand};
+use crate::storage::config::{AppPreferences, DeviceConfig, NodeConfig};
+use crate::storage::local_store::LocalStore;
+use crate::telemetry::history::TrendRange;
+use crate::telemetry::reading::Reading;
+use crate::ui::theme::{self, *};
+use crate::ui::widgets::{self, NodeCardData, TOAST_LIFETIME_SECS};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Dashboard,
-    Calibrate,
-    Settings,
-    History,
-}
+use eframe::egui::{
+    self, vec2, Align, Align2, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, Ui,
+};
 
 pub struct SoilSenseApp {
     engine: EngineHandle,
@@ -27,44 +22,64 @@ pub struct SoilSenseApp {
     prefs: AppPreferences,
 
     // UI state
-    tab: Tab,
-    selected_device_id: Option<String>,
+    selected_node: Option<String>,
+    node_configs: Vec<NodeConfig>,
+    trend_range: TrendRange,
     quitting: bool,
     form_message: Option<(bool, String)>,
-    export_path: String,
+    show_config: bool,
+    show_prefs: bool,
 
-    // Cached snapshot from the background engine
+    // Cached snapshot from the engine
     connection: ConnectionState,
-    devices: Vec<DiscoveredDevice>,
-    measurement: Option<Measurement>,
-    config: DeviceConfig,
-    firmware_version: String,
+    nodes: Vec<crate::engine::NodeInfo>,
+    active_node: Option<String>,
+    device_config: Option<DeviceConfig>,
+    firmware_version: Option<String>,
+    reading: Option<Reading>,
+    latest_by_node: std::collections::HashMap<String, Reading>,
+    history: Vec<Reading>,
+    history_len: usize,
+    daily_average: Option<f32>,
     status_message: String,
     last_error: String,
-    history_recent: Vec<Measurement>,
-    history_len: usize,
     last_update: Option<Instant>,
     connected_since: Option<Instant>,
+    scanning: bool,
     toasts: Vec<Toast>,
+    data_dir: String,
     seen_config_seq: u64,
-    seen_measurement_seq: u64,
+    seen_reading_seq: u64,
 
     // Animation state
     smooth_moisture: f32,
     last_frame: Instant,
 
-    // Calibration inputs
+    // Form inputs
+    threshold_input: u8,
+    cooldown_minutes: u32,
+    alert_enabled: bool,
+    node_name_input: String,
     dry_input: String,
     wet_input: String,
-
-    // Settings inputs
-    cfg_dry_threshold: u8,
-    cfg_wet_recovery: u8,
     cfg_sampling_ms: u32,
     cfg_sleep_ms: u32,
     cfg_lcd_enabled: bool,
     cfg_lcd_address: String,
-    cfg_name: String,
+    cfg_wet_recovery: u8,
+    last_sent_threshold: u8,
+
+    // Preferences form
+    pref_notif_enabled: bool,
+    pref_notify_dry: bool,
+    pref_notify_recovered: bool,
+    pref_notify_error: bool,
+    pref_notify_disconnect: bool,
+    pref_cooldown_secs: u32,
+    pref_max_history: u32,
+    pref_background_on_close: bool,
+    pref_default_threshold: u8,
+    pref_default_cooldown: u32,
 }
 
 impl SoilSenseApp {
@@ -73,68 +88,88 @@ impl SoilSenseApp {
 
         let engine = EngineHandle::start();
         let store = LocalStore::new();
-        let prefs = store.load_preferences();
-        let export_path = store
-            .base_dir()
-            .join("soilsense-history.csv")
-            .to_string_lossy()
-            .to_string();
+        let prefs = store.load_config().prefs;
 
         let mut app = Self {
             engine,
             store,
             prefs,
-            tab: Tab::Dashboard,
-            selected_device_id: None,
+            selected_node: None,
+            node_configs: Vec::new(),
+            trend_range: TrendRange::OneDay,
             quitting: false,
             form_message: None,
-            export_path,
+            show_config: false,
+            show_prefs: false,
             connection: ConnectionState::Disconnected,
-            devices: Vec::new(),
-            measurement: None,
-            config: DeviceConfig::default(),
-            firmware_version: "—".to_string(),
+            nodes: Vec::new(),
+            active_node: None,
+            device_config: None,
+            firmware_version: None,
+            reading: None,
+            latest_by_node: std::collections::HashMap::new(),
+            history: Vec::new(),
+            history_len: 0,
+            daily_average: None,
             status_message: String::new(),
             last_error: String::new(),
-            history_recent: Vec::new(),
-            history_len: 0,
             last_update: None,
             connected_since: None,
+            scanning: false,
             toasts: Vec::new(),
-            seen_config_seq: 0,
-            seen_measurement_seq: 0,
+            data_dir: String::new(),
+            seen_config_seq: u64::MAX,
+            seen_reading_seq: 0,
             smooth_moisture: 0.0,
             last_frame: Instant::now(),
+            threshold_input: 30,
+            cooldown_minutes: 30,
+            alert_enabled: true,
+            node_name_input: String::new(),
             dry_input: "3200".to_string(),
             wet_input: "1400".to_string(),
-            cfg_dry_threshold: 30,
-            cfg_wet_recovery: 40,
             cfg_sampling_ms: 5000,
             cfg_sleep_ms: 0,
             cfg_lcd_enabled: true,
             cfg_lcd_address: "0x27".to_string(),
-            cfg_name: "SoilSense".to_string(),
+            cfg_wet_recovery: 40,
+            last_sent_threshold: 30,
+            pref_notif_enabled: true,
+            pref_notify_dry: true,
+            pref_notify_recovered: true,
+            pref_notify_error: true,
+            pref_notify_disconnect: true,
+            pref_cooldown_secs: 300,
+            pref_max_history: 2000,
+            pref_background_on_close: true,
+            pref_default_threshold: 30,
+            pref_default_cooldown: 1800,
         };
+        app.sync_prefs_form();
         let now = Instant::now();
         app.snapshot(now);
-        app.sync_inputs_from_config();
         app
     }
 
     fn snapshot(&mut self, now: Instant) {
         let s = self.engine.shared.lock().unwrap();
         self.connection = s.connection.clone();
-        self.devices = s.devices.clone();
-        self.measurement = s.measurement.clone();
-        self.config = s.config.clone();
+        self.nodes = s.nodes.clone();
+        self.selected_node = s.selected_node.clone();
+        self.active_node = s.active_node.clone();
+        self.device_config = s.device_config.clone();
         self.firmware_version = s.firmware_version.clone();
+        self.reading = s.reading.clone();
+        self.latest_by_node = s.latest_by_node.clone();
+        self.history = s.history.clone();
+        self.history_len = s.history_len;
+        self.daily_average = s.daily_average;
         self.status_message = s.status_message.clone();
         self.last_error = s.last_error.clone();
         self.last_update = s.last_update;
         self.connected_since = s.connected_since;
-        self.history_len = s.history.len();
-        let start = s.history.len().saturating_sub(100);
-        self.history_recent = s.history[start..].to_vec();
+        self.scanning = s.scanning;
+        self.data_dir = s.data_dir.clone();
         self.toasts = s
             .toasts
             .iter()
@@ -144,994 +179,1169 @@ impl SoilSenseApp {
             .cloned()
             .collect();
         let config_seq = s.config_seq;
-        let measurement_seq = s.measurement_seq;
+        let reading_seq = s.reading_seq;
         drop(s);
 
         if config_seq != self.seen_config_seq {
             self.seen_config_seq = config_seq;
-            self.sync_inputs_from_config();
+            self.reload_node_configs();
+            self.sync_inputs_from_device();
         }
-        self.seen_measurement_seq = measurement_seq;
+        self.seen_reading_seq = reading_seq;
     }
 
-    fn sync_inputs_from_config(&mut self) {
-        let c = self.config.clone();
-        self.dry_input = c.dry.to_string();
-        self.wet_input = c.wet.to_string();
-        self.cfg_dry_threshold = c.dry_threshold;
-        self.cfg_wet_recovery = c.wet_recovery;
-        self.cfg_sampling_ms = c.sampling_interval_ms;
-        self.cfg_sleep_ms = c.sleep_interval_ms;
-        self.cfg_lcd_enabled = c.lcd_enabled;
-        self.cfg_lcd_address = format!("0x{:02X}", c.lcd_address);
-        self.cfg_name = c.name.clone();
+    fn reload_node_configs(&mut self) {
+        let config = self.store.load_config();
+        self.node_configs = config.nodes;
+        if let Some(id) = &self.selected_node {
+            if let Some(node) = self.node_configs.iter().find(|n| &n.id == id) {
+                if node.dry_threshold != self.last_sent_threshold {
+                    self.threshold_input = node.dry_threshold;
+                    self.last_sent_threshold = node.dry_threshold;
+                }
+                self.cooldown_minutes = (node.alert_cooldown_secs / 60).clamp(1, 24 * 7) as u32;
+                self.alert_enabled = node.alert_enabled;
+                self.node_name_input = node.name.clone();
+            }
+        }
+    }
+
+    fn sync_inputs_from_device(&mut self) {
+        if let Some(c) = self.device_config.clone() {
+            self.dry_input = c.dry.to_string();
+            self.wet_input = c.wet.to_string();
+            self.cfg_sampling_ms = c.sampling_interval_ms;
+            self.cfg_sleep_ms = c.sleep_interval_ms;
+            self.cfg_lcd_enabled = c.lcd_enabled;
+            self.cfg_lcd_address = format!("0x{:02X}", c.lcd_address);
+            self.cfg_wet_recovery = c.wet_recovery;
+        }
+    }
+
+    fn sync_prefs_form(&mut self) {
+        let p = &self.prefs;
+        self.pref_notif_enabled = p.notifications_enabled;
+        self.pref_notify_dry = p.notify_dry;
+        self.pref_notify_recovered = p.notify_recovered;
+        self.pref_notify_error = p.notify_sensor_error;
+        self.pref_notify_disconnect = p.notify_disconnect;
+        self.pref_cooldown_secs = p.notification_cooldown_secs.min(u32::MAX as u64) as u32;
+        self.pref_max_history = p.max_history_points.min(u32::MAX as usize) as u32;
+        self.pref_background_on_close = p.background_on_close;
+        self.pref_default_threshold = p.default_dry_threshold;
+        self.pref_default_cooldown = p.default_alert_cooldown_secs.min(u32::MAX as u64) as u32;
     }
 
     fn save_prefs(&mut self) {
-        if let Err(e) = self.store.save_preferences(&self.prefs) {
-            self.form_message = Some((false, format!("Could not save preferences: {e}")));
-        }
+        self.prefs.notifications_enabled = self.pref_notif_enabled;
+        self.prefs.notify_dry = self.pref_notify_dry;
+        self.prefs.notify_recovered = self.pref_notify_recovered;
+        self.prefs.notify_sensor_error = self.pref_notify_error;
+        self.prefs.notify_disconnect = self.pref_notify_disconnect;
+        self.prefs.notification_cooldown_secs = self.pref_cooldown_secs as u64;
+        self.prefs.max_history_points = self.pref_max_history as usize;
+        self.prefs.background_on_close = self.pref_background_on_close;
+        self.prefs.default_dry_threshold = self.pref_default_threshold;
+        self.prefs.default_alert_cooldown_secs = self.pref_default_cooldown as u64;
+        // The engine owns the config file; it persists on UpdatePrefs.
         self.engine.send(UiCommand::UpdatePrefs(self.prefs.clone()));
+    }
+
+    fn selected_threshold(&self) -> u8 {
+        self.node_configs
+            .iter()
+            .find(|n| Some(n.id.as_str()) == self.selected_node.as_deref())
+            .map(|n| n.dry_threshold)
+            .unwrap_or(self.threshold_input)
     }
 
     fn connection_visual(&self) -> (&'static str, Color32, bool) {
         match &self.connection {
-            ConnectionState::Disconnected => ("Disconnected", SLATE, false),
-            ConnectionState::Scanning => ("Scanning...", CYAN, true),
-            ConnectionState::Connecting => ("Connecting...", AMBER, true),
-            ConnectionState::Connected => ("Connected", TEAL, true),
-            ConnectionState::Error(_) => ("BLE Error", RED, false),
+            ConnectionState::Disconnected => ("BLE Idle", SLATE, false),
+            ConnectionState::Scanning => ("BLE Scan: Active", MOSS, true),
+            ConnectionState::Connecting => ("Connecting…", AMBER, true),
+            ConnectionState::Connected => ("Connected", SAGE, true),
+            ConnectionState::Reconnecting => ("Reconnecting…", AMBER, true),
+            ConnectionState::Error(_) => ("BLE Error", TERRA, false),
         }
-    }
-
-    fn selected_device_name(&self) -> String {
-        if let Some(id) = &self.selected_device_id {
-            if let Some(d) = self.devices.iter().find(|d| &d.id == id) {
-                return format!("{} ({})", d.name, d.id);
-            }
-            return id.clone();
-        }
-        "None".to_string()
     }
 
     fn ui_form_message(&self, ui: &mut Ui) {
         if let Some((ok, msg)) = &self.form_message {
-            let col = if *ok { TEAL } else { CORAL };
+            let col = if *ok { SAGE } else { TERRA };
             let (rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-            ui.painter().rect_filled(rect, 10.0, with_alpha(col, 22));
+                ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+            ui.painter().rect_filled(rect, 8.0, with_alpha(col, 18));
             ui.painter()
-                .rect_stroke(rect, 10.0, Stroke::new(1.0_f32, with_alpha(col, 110)));
+                .rect_stroke(rect, 8.0, Stroke::new(1.0_f32, with_alpha(col, 90)));
             ui.painter().text(
                 Pos2::new(rect.left() + 12.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 msg,
                 egui::FontId::proportional(12.0),
-                col,
+                darken(col, 0.2),
             );
         }
     }
 
-    // ---- Header ------------------------------------------------------------
+    // ---- Header ----------------------------------------------------------------
 
     fn ui_header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            // Leaf mark + title.
+            let (mark, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+            ui.painter().circle_filled(mark.center(), 6.0, SAGE);
+            ui.painter()
+                .circle_filled(mark.center() + vec2(2.0, -2.0), 2.4, Color32::WHITE);
+
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(
-                    RichText::new("SoilSense")
-                        .size(27.0)
+                    RichText::new("ESP32 Soil Moisture BLE Monitor")
+                        .size(17.0)
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(TEXT),
                 );
                 ui.label(
-                    RichText::new("USB-powered ESP32 soil moisture monitor")
-                        .size(11.5)
+                    RichText::new("SoilSense · direct BLE · local-only telemetry")
+                        .size(11.0)
                         .color(MUTED),
                 );
-                let (rect, _) = ui.allocate_exact_size(vec2(190.0, 3.0), Sense::hover());
-                paint_pill_gradient(ui.painter(), rect, TEAL, PINK);
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::ghost_button(ui, "Quit", true).clicked() {
+                if widgets::button(ui, "Quit", widgets::ButtonStyle::Soft, true).clicked() {
                     self.quitting = true;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                if widgets::ghost_button(ui, "Minimize", true).clicked() {
+                if widgets::button(ui, "—", widgets::ButtonStyle::Soft, true).clicked() {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
                 let (label, color, pulsing) = self.connection_visual();
-                widgets::status_pill(ui, label, color, pulsing);
+                let connected_count = if matches!(self.connection, ConnectionState::Connected) {
+                    1
+                } else {
+                    0
+                };
+                let status_text = format!(
+                    "{label}  •  {} node{} connected  •  portable data",
+                    connected_count,
+                    if connected_count == 1 { "" } else { "s" }
+                );
+                ui.horizontal(|ui| {
+                    let t = ui.input(|i| i.time) as f32;
+                    let pulse = if pulsing {
+                        0.5 + 0.5 * (t * 2.6).sin()
+                    } else {
+                        0.0
+                    };
+                    let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot.center(), 4.0 + pulse * 1.5, color);
+                    ui.label(RichText::new(status_text).size(11.5).color(MUTED));
+                });
             });
         });
     }
 
-    // ---- Left column -------------------------------------------------------
+    // ---- Sidebar -----------------------------------------------------------------
 
-    fn ui_left_column(&mut self, ui: &mut Ui) {
-        let scanning = matches!(self.connection, ConnectionState::Scanning);
-        let connecting = matches!(self.connection, ConnectionState::Connecting);
-        let connected = matches!(self.connection, ConnectionState::Connected);
-
-        theme::card_frame().show(ui, |ui| {
-            widgets::section_header(ui, "Connection", "Bluetooth Low Energy · direct");
-            ui.add_space(2.0);
-
-            ui.horizontal_wrapped(|ui| {
-                if widgets::pill_button(
-                    ui,
-                    if scanning { "Scanning" } else { "Scan" },
-                    CYAN,
-                    TEAL,
-                    !connected && !connecting && !scanning,
-                )
-                .clicked()
-                {
-                    self.selected_device_id = None;
-                    self.last_error.clear();
+    fn ui_sidebar(&mut self, ui: &mut Ui) {
+        let width = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("BLE NODES ({})", self.nodes.len()))
+                    .size(12.0)
+                    .strong()
+                    .color(MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::button(ui, "Scan", widgets::ButtonStyle::Soft, true).clicked() {
                     self.engine.send(UiCommand::Scan);
                 }
-                if scanning && widgets::ghost_button(ui, "Stop", true).clicked() {
-                    self.engine.send(UiCommand::StopScan);
-                }
-                if connecting {
-                    if widgets::ghost_button(ui, "Cancel", true).clicked() {
-                        self.engine.send(UiCommand::Disconnect);
-                    }
-                } else if connected {
-                    if widgets::pill_button(ui, "Disconnect", CORAL, PINK, true).clicked() {
-                        self.engine.send(UiCommand::Disconnect);
-                    }
-                } else if widgets::pill_button(
-                    ui,
-                    "Connect",
-                    TEAL,
-                    VIOLET,
-                    self.selected_device_id.is_some(),
-                )
-                .clicked()
-                {
-                    if let Some(id) = self.selected_device_id.clone() {
-                        self.last_error.clear();
-                        self.engine.send(UiCommand::Connect(id));
-                    }
-                }
             });
-
-            ui.horizontal(|ui| {
-                if widgets::ghost_button(ui, "Refresh", connected).clicked() {
-                    self.engine.send(UiCommand::Refresh);
-                }
-                if widgets::ghost_button(ui, "Ping", connected).clicked() {
-                    self.engine
-                        .send(UiCommand::SendCommand(protocol::CMD_PING.to_string()));
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.label(RichText::new("Discovered devices").size(11.5).color(MUTED));
-
-            let list_w = ui.available_width();
-            let devices = self.devices.clone();
-            ScrollArea::vertical()
-                .id_source("devices_scroll")
-                .max_height(172.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    if devices.is_empty() {
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(if scanning {
-                                "Listening for SoilSense advertisements..."
-                            } else {
-                                "No devices yet. Press Scan."
-                            })
-                            .size(12.0)
-                            .color(DIM),
-                        );
-                        ui.add_space(8.0);
-                    } else {
-                        for d in &devices {
-                            let selected =
-                                self.selected_device_id.as_deref() == Some(d.id.as_str());
-                            let name = if d.name.trim().is_empty() {
-                                "SoilSense"
-                            } else {
-                                d.name.trim()
-                            };
-                            if widgets::device_row(ui, list_w, name, &d.id, d.rssi, selected)
-                                .clicked()
-                            {
-                                self.selected_device_id = Some(d.id.clone());
-                            }
-                            ui.add_space(4.0);
-                        }
-                    }
-                });
-
-            if let Some(status) = self.connection_status_text() {
-                ui.add_space(2.0);
-                ui.label(RichText::new(status).size(11.5).color(MUTED));
-            }
-            if !self.last_error.is_empty() {
-                ui.label(
-                    RichText::new(format!("Error: {}", self.last_error))
-                        .size(11.5)
-                        .color(CORAL),
-                );
-            }
         });
+        ui.add_space(6.0);
 
-        ui.add_space(10.0);
-        self.ui_device_card(ui);
-    }
+        // Reserve room for the bottom utility block so the list never pushes
+        // it out of the panel.
+        let list_h = (ui.available_height() - 150.0).max(120.0);
 
-    fn connection_status_text(&self) -> Option<String> {
-        if !self.status_message.is_empty() {
-            return Some(self.status_message.clone());
-        }
-        None
-    }
-
-    fn ui_device_card(&mut self, ui: &mut Ui) {
-        let firmware = self.firmware_version.clone();
-        let name = self.config.name.clone();
-        let selected = self.selected_device_name();
-        let last_update = self
-            .last_update
-            .map(|t| format!("{}s ago", t.elapsed().as_secs()))
-            .unwrap_or_else(|| "never".to_string());
-        let connected_for = self
-            .connected_since
-            .map(|t| format!("{}s", t.elapsed().as_secs()))
-            .unwrap_or_else(|| "—".to_string());
-
-        theme::card_frame().show(ui, |ui| {
-            widgets::section_header(ui, "Device", "");
-            ui.add_space(2.0);
-            egui::Grid::new("device_grid")
-                .num_columns(2)
-                .spacing(vec2(12.0, 8.0))
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Firmware").size(12.0).color(MUTED));
-                    ui.label(RichText::new(&firmware).monospace().color(TEXT));
-                    ui.end_row();
-
-                    ui.label(RichText::new("Name").size(12.0).color(MUTED));
-                    ui.label(RichText::new(&name).color(TEXT));
-                    ui.end_row();
-
-                    ui.label(RichText::new("Protocol").size(12.0).color(MUTED));
-                    ui.label(
-                        RichText::new(format!("v{}", protocol::PROTOCOL_VERSION)).color(TEXT),
-                    );
-                    ui.end_row();
-
-                    ui.label(RichText::new("Selected").size(12.0).color(MUTED));
-                    ui.label(RichText::new(&selected).size(11.5).color(TEXT));
-                    ui.end_row();
-
-                    ui.label(RichText::new("Last reading").size(12.0).color(MUTED));
-                    ui.label(RichText::new(&last_update).color(TEXT));
-                    ui.end_row();
-
-                    ui.label(RichText::new("Connected for").size(12.0).color(MUTED));
-                    ui.label(RichText::new(&connected_for).color(TEXT));
-                    ui.end_row();
-                });
-
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(if self.prefs.background_on_close {
-                    "Background mode is ON: closing the window minimizes to the taskbar and the monitor keeps running."
-                } else {
-                    "Background mode is OFF: closing the window exits the app."
-                })
-                .size(11.0)
-                .color(DIM),
-            );
-        });
-    }
-
-    // ---- Right column ------------------------------------------------------
-
-    fn ui_tabs(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let tabs = [
-                (Tab::Dashboard, "Dashboard"),
-                (Tab::Calibrate, "Calibrate"),
-                (Tab::Settings, "Settings"),
-                (Tab::History, "History"),
-            ];
-            for (tab, label) in tabs {
-                if widgets::tab_button(ui, label, self.tab == tab).clicked() {
-                    self.tab = tab;
-                }
-            }
-        });
-    }
-
-    fn ui_dashboard(&mut self, ui: &mut Ui) {
-        let has_data = self.measurement.is_some();
-        let status = self.measurement.as_ref().map(|m| m.status);
-        let (c1, c2) = gauge_colors(status);
+        let nodes = self.nodes.clone();
+        let selected = self.selected_node.clone();
+        let active = self.active_node.clone();
         let connected = matches!(self.connection, ConnectionState::Connected);
+        let reconnecting = matches!(
+            self.connection,
+            ConnectionState::Reconnecting | ConnectionState::Connecting
+        );
+        let latest = self.latest_by_node.clone();
+        let thresholds: std::collections::HashMap<String, u8> = self
+            .node_configs
+            .iter()
+            .map(|n| (n.id.clone(), n.dry_threshold))
+            .collect();
 
-        theme::card_frame().show(ui, |ui| {
-            // Stack the gauge above the details on narrower windows so the
-            // stat tiles never collide with the gauge.
-            let narrow = ui.available_width() < 560.0;
-            let gauge_size = if narrow { 184.0 } else { 212.0 };
-            let sub = match status {
-                Some(s) => s.label(),
-                None => "waiting for sensor",
-            };
-
-            if narrow {
-                ui.vertical(|ui| {
-                    widgets::gauge(ui, gauge_size, self.smooth_moisture, has_data, c1, c2, sub);
-                    ui.add_space(2.0);
-                    self.ui_live_moisture_details(ui, has_data, status, connected, c1, c2);
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        widgets::gauge(ui, gauge_size, self.smooth_moisture, has_data, c1, c2, sub);
-                    });
+        ScrollArea::vertical()
+            .id_source("node_list")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if nodes.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(if self.scanning {
+                            "Listening for SoilSense advertisements…"
+                        } else {
+                            "No nodes yet.\nPress Scan to discover BLE nodes."
+                        })
+                        .size(12.0)
+                        .color(DIM),
+                    );
+                }
+                for n in &nodes {
+                    let is_selected = selected.as_deref() == Some(n.id.as_str());
+                    let moisture = latest.get(&n.id).map(|r| r.moisture_percent);
+                    let dry = moisture
+                        .map(|m| m < thresholds.get(&n.id).copied().unwrap_or(30))
+                        .unwrap_or(false);
+                    let (state_label, state_color) =
+                        if Some(n.id.as_str()) == active.as_deref() && connected {
+                            ("Connected", SAGE)
+                        } else if Some(n.id.as_str()) == active.as_deref() && reconnecting {
+                            ("Reconnecting", AMBER)
+                        } else if n.discovered {
+                            ("In range", MOSS)
+                        } else if n.known {
+                            ("Saved", SLATE)
+                        } else {
+                            ("New", DIM)
+                        };
+                    let data = NodeCardData {
+                        name: &n.name,
+                        id: &n.id,
+                        rssi: n.rssi,
+                        moisture,
+                        state_label,
+                        state_color,
+                        dry,
+                    };
+                    if widgets::node_card(ui, width, &data, is_selected).clicked() {
+                        self.selected_node = Some(n.id.clone());
+                        self.engine.send(UiCommand::SelectNode(n.id.clone()));
+                        self.form_message = None;
+                    }
                     ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - 2.0).max(220.0));
-                        self.ui_live_moisture_details(ui, has_data, status, connected, c1, c2);
-                    });
-                });
-            }
-        });
+                }
+            });
 
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Bottom utilities.
+        ui.label(
+            RichText::new("BLE Adapter")
+                .size(10.5)
+                .strong()
+                .color(MUTED),
+        );
+        ui.label(RichText::new("Windows Bluetooth LE").size(11.0).color(TEXT));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Portable data")
+                .size(10.5)
+                .strong()
+                .color(MUTED),
+        );
+        let dir_label = self.data_dir.clone();
+        let short: String = dir_label.chars().take(40).collect();
+        ui.label(
+            RichText::new(if dir_label.chars().count() > 40 {
+                format!("…{short}")
+            } else {
+                short
+            })
+            .size(10.0)
+            .monospace()
+            .color(DIM),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Default threshold for new nodes")
+                .size(10.5)
+                .color(MUTED),
+        );
+        let mut def_t = self.pref_default_threshold;
+        if ui
+            .add(
+                egui::DragValue::new(&mut def_t)
+                    .clamp_range(0..=100)
+                    .suffix("%"),
+            )
+            .changed()
+        {
+            self.pref_default_threshold = def_t;
+            self.save_prefs();
+        }
+    }
+
+    // ---- Main workspace ---------------------------------------------------------------
+
+    fn ui_workspace(&mut self, ui: &mut Ui) {
+        let Some(node_id) = self.selected_node.clone() else {
+            theme::card_frame().show(ui, |ui| {
+                ui.add_space(24.0);
+                ui.label(
+                    RichText::new("No node selected")
+                        .size(16.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Scan for ESP32 SoilSense nodes, pick one from the sidebar, then connect to start receiving live moisture telemetry over BLE.")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+                ui.add_space(10.0);
+                if widgets::button(ui, "Scan for nodes", widgets::ButtonStyle::Primary, true)
+                    .clicked()
+                {
+                    self.engine.send(UiCommand::Scan);
+                }
+                ui.add_space(24.0);
+            });
+            return;
+        };
+
+        let node_name = self
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| node_id.clone());
+        let connected = matches!(self.connection, ConnectionState::Connected)
+            && self.active_node.as_deref() == Some(node_id.as_str());
+        let connecting = matches!(self.connection, ConnectionState::Connecting)
+            && self.active_node.as_deref() == Some(node_id.as_str());
+        let reconnecting = matches!(self.connection, ConnectionState::Reconnecting)
+            && self.active_node.as_deref() == Some(node_id.as_str());
+        let is_active_node = connected || connecting || reconnecting;
+
+        self.ui_node_header(
+            ui,
+            &node_name,
+            &node_id,
+            connected,
+            connecting,
+            reconnecting,
+            is_active_node,
+        );
         ui.add_space(10.0);
-
-        theme::card_frame().show(ui, |ui| {
-            widgets::section_header(
-                ui,
-                "Moisture trend",
-                &format!(
-                    "Recent readings (last {} shown of {} stored)",
-                    self.history_recent.len().min(60),
-                    self.history_len
-                ),
-            );
-            ui.add_space(4.0);
-            let start = self.history_recent.len().saturating_sub(60);
-            let vals: Vec<u8> = self.history_recent[start..]
-                .iter()
-                .map(|m| m.moisture_percent)
-                .collect();
-            widgets::sparkline(ui, &vals, 118.0, c1, c2, has_data);
-        });
+        self.ui_gauge_and_thresholds(ui, &node_id);
+        ui.add_space(10.0);
+        self.ui_trend_chart(ui);
+        ui.add_space(10.0);
+        self.ui_stat_strip(ui);
+        ui.add_space(10.0);
+        self.ui_device_configuration(ui, connected);
+        ui.add_space(10.0);
+        self.ui_alerts_preferences(ui);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ui_live_moisture_details(
+    fn ui_node_header(
         &mut self,
         ui: &mut Ui,
-        has_data: bool,
-        status: Option<SensorStatus>,
+        node_name: &str,
+        node_id: &str,
         connected: bool,
-        c1: Color32,
-        c2: Color32,
+        connecting: bool,
+        reconnecting: bool,
+        is_active: bool,
     ) {
-        widgets::section_header(ui, "Live moisture", "Direct BLE · nothing leaves this PC");
-
-        ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            let (label, col) = match status {
-                Some(s) => (s.label(), status_color(s)),
-                None => ("No data", SLATE),
-            };
-            let pulsing = connected && has_data && !status.map(|s| s.is_error()).unwrap_or(false);
-            widgets::status_pill(ui, label, col, pulsing);
-            if let Some(m) = &self.measurement {
-                widgets::badge(
-                    ui,
-                    if m.valid { "VALID" } else { "INVALID" },
-                    if m.valid { TEAL } else { RED },
-                );
-            }
-        });
-
-        ui.add_space(4.0);
-        // Moisture bar with dry-threshold marker
-        let moisture = self
-            .measurement
-            .as_ref()
-            .map(|m| m.moisture_percent)
-            .unwrap_or(0);
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
-        let frac = if has_data {
-            moisture as f32 / 100.0
-        } else {
-            0.0
-        };
-        paint_gradient_progress(ui.painter(), rect, frac, c1, c2);
-        let marker_x = rect.left() + rect.width() * (self.config.dry_threshold as f32 / 100.0);
-        ui.painter().line_segment(
-            [
-                Pos2::new(marker_x, rect.top() - 3.0),
-                Pos2::new(marker_x, rect.bottom() + 3.0),
-            ],
-            Stroke::new(2.0_f32, AMBER),
-        );
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Dry threshold {}%", self.config.dry_threshold))
-                    .size(10.5)
-                    .color(AMBER),
-            );
-            ui.label(
-                RichText::new(format!("Recovery {}%", self.config.wet_recovery))
-                    .size(10.5)
-                    .color(TEAL),
-            );
-        });
-
-        ui.add_space(4.0);
-
-        // 2 x 2 stat tiles
-        let tile_w = ((ui.available_width() - 10.0) / 2.0).max(130.0);
-        let raw_val = self
-            .measurement
-            .as_ref()
-            .map(|m| m.raw_adc.to_string())
-            .unwrap_or_else(|| "—".to_string());
-        let raw_sub = self
-            .measurement
-            .as_ref()
-            .filter(|m| !m.valid)
-            .map(|_| "probe check needed")
-            .unwrap_or("12-bit ADC");
-
-        let time_val = self
-            .measurement
-            .as_ref()
-            .and_then(|m| m.timestamp.get(11..19))
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "—".to_string());
-        let (status_val, status_sub) = match &self.measurement {
-            Some(m) => (
-                m.status.label().to_string(),
-                if m.valid {
-                    "reading valid".to_string()
-                } else {
-                    "check probe / calibration".to_string()
-                },
-            ),
-            None => ("No data".to_string(), "connect a device".to_string()),
-        };
-        let fw_val = self.firmware_version.clone();
-        let tile1 = raw_val;
-        let tile2 = status_val;
-        let tile3 = time_val;
-        let tile4 = fw_val;
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            widgets::stat_tile(ui, tile_w, "RAW ADC", &tile1, raw_sub, CYAN);
-            widgets::stat_tile(
-                ui,
-                tile_w,
-                "SENSOR STATUS",
-                &tile2,
-                &status_sub,
-                status.map(status_color).unwrap_or(SLATE),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            widgets::stat_tile(
-                ui,
-                tile_w,
-                "LAST UPDATE",
-                &tile3,
-                "device clock (ms uptime)",
-                VIOLET,
-            );
-            widgets::stat_tile(ui, tile_w, "FIRMWARE", &tile4, "protocol v1", PINK);
-        });
-    }
-
-    fn ui_calibrate(&mut self, ui: &mut Ui) {
-        let connected = matches!(self.connection, ConnectionState::Connected);
-        let current_raw = self.measurement.as_ref().map(|m| m.raw_adc);
-        let device_dry = self.config.dry;
-        let device_wet = self.config.wet;
-
         theme::card_frame().show(ui, |ui| {
-            widgets::section_header(
-                ui,
-                "Calibration",
-                "Empirical mapping from raw ADC to moisture percentage",
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Place the probe in dry air for the dry point, then in water or saturated soil for the wet point. Many capacitive sensors read HIGHER raw when dry — reversed ranges are supported. Moisture % is an empirical calibration, not a laboratory measurement.",
-                )
-                .size(12.0)
-                .color(MUTED),
-            );
-
-            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Current raw ADC").size(13.0).color(MUTED));
-                ui.label(
-                    RichText::new(
-                        current_raw
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "—".to_string()),
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new(node_name.to_string())
+                            .size(19.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    let last_sync = self
+                        .last_update
+                        .map(|t| format_time_ago(t.elapsed()))
+                        .unwrap_or_else(|| "never".to_string());
+                    let fw = self
+                        .firmware_version
+                        .clone()
+                        .unwrap_or_else(|| "—".to_string());
+                    ui.label(
+                        RichText::new(format!(
+                            "Last sync: {last_sync}  •  {node_id}  •  firmware {fw}"
+                        ))
+                        .size(11.5)
+                        .color(MUTED),
+                    );
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.history_len > 0
+                        && widgets::button(ui, "Export CSV", widgets::ButtonStyle::Soft, true)
+                            .clicked()
+                    {
+                        self.export_csv(node_id);
+                    }
+                    if widgets::button(ui, "Sync Now", widgets::ButtonStyle::Soft, connected)
+                        .clicked()
+                    {
+                        self.engine.send(UiCommand::Sync);
+                        self.form_message =
+                            Some((true, "Reading latest snapshot from node…".to_string()));
+                    }
+                    if connected {
+                        if widgets::button(ui, "Disconnect", widgets::ButtonStyle::Danger, true)
+                            .clicked()
+                        {
+                            self.engine.send(UiCommand::Disconnect);
+                        }
+                    } else if widgets::button(
+                        ui,
+                        if connecting || reconnecting {
+                            "Reconnecting…"
+                        } else {
+                            "Connect"
+                        },
+                        widgets::ButtonStyle::Primary,
+                        !is_active,
                     )
-                    .size(20.0)
-                    .strong()
-                    .color(CYAN),
-                );
-                if widgets::ghost_button(ui, "Read now", connected).clicked() {
-                    self.engine.send(UiCommand::Refresh);
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Dry raw (0-4095)").size(13.0).color(TEXT));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.dry_input)
-                        .desired_width(92.0)
-                        .hint_text("3200"),
-                );
-                if widgets::ghost_button(ui, "Use current", connected && current_raw.is_some())
                     .clicked()
-                {
-                    if let Some(v) = current_raw {
-                        self.dry_input = v.to_string();
+                    {
+                        self.last_error.clear();
+                        self.engine.send(UiCommand::Connect(node_id.to_string()));
                     }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Wet raw (0-4095)").size(13.0).color(TEXT));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.wet_input)
-                        .desired_width(92.0)
-                        .hint_text("1400"),
-                );
-                if widgets::ghost_button(ui, "Use current", connected && current_raw.is_some())
-                    .clicked()
-                {
-                    if let Some(v) = current_raw {
-                        self.wet_input = v.to_string();
-                    }
-                }
-            });
-
-            ui.add_space(4.0);
-            let preview = match self.calibration_inputs() {
-                Ok((dry, wet)) => {
-                    let mut cfg = self.config.clone();
-                    cfg.dry = dry;
-                    cfg.wet = wet;
-                    match cfg.validate() {
-                        Ok(_) => {
-                            let msg = if let Some(raw) = current_raw {
-                                format!(
-                                    "Calibration valid · current raw {} maps to {}%",
-                                    raw,
-                                    raw_to_percent(raw, dry, wet)
-                                )
-                            } else {
-                                format!(
-                                    "Calibration valid · dry {} = 0%, wet {} = 100%",
-                                    dry, wet
-                                )
-                            };
-                            Ok((dry, wet, msg))
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                Err(e) => Err(e),
-            };
-
-            match &preview {
-                Ok((_, _, msg)) => {
-                    ui.label(RichText::new(msg).size(12.5).color(TEAL));
-                }
-                Err(msg) => {
-                    ui.label(RichText::new(msg).size(12.5).color(CORAL));
-                }
-            }
-
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let can_apply = connected && preview.is_ok();
-                if widgets::pill_button(ui, "Apply calibration", TEAL, VIOLET, can_apply).clicked() {
-                    if let Ok((dry, wet, _)) = &preview {
-                        self.form_message = Some((
-                            true,
-                            format!("Sending calibration (dry={dry}, wet={wet}) to device..."),
-                        ));
-                        self.engine.send(UiCommand::WriteCalibration(*dry, *wet));
-                    }
-                }
-                if widgets::pill_button(ui, "Save on device", CYAN, TEAL, connected).clicked() {
-                    self.engine
-                        .send(UiCommand::SendCommand(protocol::CMD_SAVE_SETTINGS.to_string()));
-                    self.form_message = Some((true, "Save to NVS requested.".to_string()));
-                }
-                if widgets::ghost_button(ui, "Read back from device", connected).clicked() {
-                    self.engine.send(UiCommand::Refresh);
-                    self.form_message = Some((true, "Reading calibration from device...".to_string()));
-                }
-            });
-
-            ui.add_space(4.0);
-            self.ui_form_message(ui);
-
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "Device currently reports dry={}, wet={}. Use 'Use current' with a live reading, or type values manually.",
-                    device_dry, device_wet
-                ))
-                .size(11.0)
-                .color(DIM),
-            );
-        });
-    }
-
-    fn calibration_inputs(&self) -> Result<(u16, u16), String> {
-        let dry = self
-            .dry_input
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| "Dry value must be a number between 0 and 4095.".to_string())?;
-        let wet = self
-            .wet_input
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| "Wet value must be a number between 0 and 4095.".to_string())?;
-        if dry > 4095 || wet > 4095 {
-            return Err("Calibration raw values must be between 0 and 4095.".to_string());
-        }
-        if dry == wet {
-            return Err("Dry and wet calibration must differ.".to_string());
-        }
-        let diff = dry.abs_diff(wet);
-        if diff < 100 {
-            return Err("Dry/wet separation must be at least 100 ADC counts.".to_string());
-        }
-        Ok((dry, wet))
-    }
-
-    fn ui_settings(&mut self, ui: &mut Ui) {
-        let connected = matches!(self.connection, ConnectionState::Connected);
-
-        theme::card_frame().show(ui, |ui| {
-            widgets::section_header(
-                ui,
-                "Thresholds & timing",
-                "Written over BLE and persisted in the device's NVS",
-            );
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Dry threshold").size(12.5).color(MUTED));
-                ui.add(
-                    egui::Slider::new(&mut self.cfg_dry_threshold, 0..=100).suffix("%"),
-                );
-            });
-            ui.label(
-                RichText::new("Raises the 'too dry' alert when moisture is at or below this value.")
-                    .size(10.5)
-                    .color(DIM),
-            );
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Wet recovery").size(12.5).color(MUTED));
-                ui.add(
-                    egui::Slider::new(&mut self.cfg_wet_recovery, 0..=100).suffix("%"),
-                );
-            });
-            ui.label(
-                RichText::new("Marks the soil as recovered once moisture reaches this value (must be above the dry threshold).")
-                    .size(10.5)
-                    .color(DIM),
-            );
-
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Sampling interval").size(12.5).color(MUTED));
-                ui.add(
-                    egui::DragValue::new(&mut self.cfg_sampling_ms)
-                        .clamp_range(1000..=3_600_000)
-                        .speed(100.0)
-                        .suffix(" ms"),
-                );
-                ui.label(RichText::new("1000 ms – 1 h").size(10.5).color(DIM));
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Sleep interval").size(12.5).color(MUTED));
-                ui.add(
-                    egui::DragValue::new(&mut self.cfg_sleep_ms)
-                        .clamp_range(0..=3_600_000)
-                        .speed(100.0)
-                        .suffix(" ms"),
-                );
-                ui.label(RichText::new("0 = off").size(10.5).color(DIM));
-            });
-            ui.label(
-                RichText::new("Sleep > 0 enters deep sleep between cycles only while disconnected. BLE is unavailable during sleep, so keep 0 for live monitoring.")
-                    .size(10.5)
-                    .color(DIM),
-            );
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.cfg_lcd_enabled, "LCD enabled");
-                ui.label(RichText::new("I²C address").size(12.5).color(MUTED));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg_lcd_address)
-                        .desired_width(66.0)
-                        .hint_text("0x27"),
-                );
-                ui.label(RichText::new("Name").size(12.5).color(MUTED));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg_name)
-                        .desired_width(130.0)
-                        .hint_text("SoilSense"),
-                );
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let mut build_error = None;
-                if widgets::pill_button(ui, "Apply settings", TEAL, VIOLET, connected).clicked() {
-                    match self.build_config_from_inputs() {
-                        Ok(cfg) => {
-                            self.engine.send(UiCommand::WriteConfig(cfg));
-                            self.form_message = Some((
-                                true,
-                                "Settings sent to device; waiting for confirmation.".to_string(),
-                            ));
-                        }
-                        Err(e) => build_error = Some(e),
-                    }
-                }
-                if widgets::pill_button(ui, "Save on device", CYAN, TEAL, connected).clicked() {
-                    self.engine
-                        .send(UiCommand::SendCommand(protocol::CMD_SAVE_SETTINGS.to_string()));
-                    self.form_message = Some((true, "Save to NVS requested.".to_string()));
-                }
-                if widgets::ghost_button(ui, "Reset device defaults", connected).clicked() {
-                    self.engine
-                        .send(UiCommand::SendCommand(protocol::CMD_RESET_DEFAULTS.to_string()));
-                    self.form_message = Some((
-                        true,
-                        "Reset-to-defaults requested; device defaults will reload.".to_string(),
-                    ));
-                }
-                if let Some(e) = build_error {
-                    self.form_message = Some((false, e));
-                }
-            });
-
-            ui.add_space(4.0);
-            self.ui_form_message(ui);
-
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "Device reports: dry={}, wet={}, dryThreshold={}%, wetRecovery={}%, sampling={} ms, sleep={} ms, LCD {} at 0x{:02X}.",
-                    self.config.dry,
-                    self.config.wet,
-                    self.config.dry_threshold,
-                    self.config.wet_recovery,
-                    self.config.sampling_interval_ms,
-                    self.config.sleep_interval_ms,
-                    if self.config.lcd_enabled { "on" } else { "off" },
-                    self.config.lcd_address,
-                ))
-                .size(11.0)
-                .color(DIM),
-            );
-        });
-
-        ui.add_space(10.0);
-
-        theme::card_frame().show(ui, |ui| {
-            widgets::section_header(
-                ui,
-                "Notifications & background",
-                "Local alerts generated from live BLE data",
-            );
-            ui.add_space(4.0);
-            let mut changed = false;
-            changed |= ui
-                .checkbox(&mut self.prefs.notifications_enabled, "Enable local notifications")
-                .changed();
-            ui.add_enabled_ui(self.prefs.notifications_enabled, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    changed |= ui.checkbox(&mut self.prefs.notify_dry, "Soil too dry").changed();
-                    changed |= ui
-                        .checkbox(&mut self.prefs.notify_recovered, "Recovered")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.prefs.notify_sensor_error, "Sensor error")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.prefs.notify_disconnect, "Disconnect")
-                        .changed();
                 });
             });
+
+            if reconnecting {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Link lost — retrying with backoff. Data shown is the last received.",
+                    )
+                    .size(11.5)
+                    .color(darken(AMBER, 0.25)),
+                );
+            }
+            if !self.last_error.is_empty() && !is_active {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Error: {}", self.last_error))
+                        .size(11.5)
+                        .color(TERRA),
+                );
+            }
+            if !self.status_message.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&self.status_message).size(10.5).color(DIM));
+            }
+        });
+    }
+
+    fn ui_gauge_and_thresholds(&mut self, ui: &mut Ui, node_id: &str) {
+        let threshold = self.selected_threshold();
+        let avail = ui.available_width();
+        if avail >= 700.0 {
+            let gauge_w = 380.0f32.min((avail - 10.0) * 0.55);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Cooldown").size(12.5).color(MUTED));
-                let mut cd = self.prefs.notification_cooldown_secs.min(86400) as u32;
+                self.ui_gauge_card(ui, gauge_w);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.set_width((avail - gauge_w - 10.0).max(280.0));
+                    self.ui_threshold_card(ui, node_id);
+                });
+            });
+        } else {
+            self.ui_gauge_card(ui, avail);
+            ui.add_space(10.0);
+            self.ui_threshold_card(ui, node_id);
+        }
+    }
+
+    fn ui_gauge_card(&mut self, ui: &mut Ui, gauge_w: f32) {
+        let threshold = self.selected_threshold();
+        let moisture = self.reading.as_ref().map(|r| r.moisture_percent as f32);
+        let has_data = self.reading.is_some();
+        let dry = has_data && moisture.unwrap_or(0.0) < threshold as f32;
+
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(gauge_w);
+            widgets::section_title(ui, "Current Soil Moisture", "live BLE reading");
+            ui.add_space(4.0);
+            let (status_label, status_color) = match (has_data, dry) {
+                (false, _) => ("No data", DIM),
+                (true, true) => ("Dry Alert", TERRA),
+                (true, false) => {
+                    let m = moisture.unwrap_or(0.0);
+                    if m < threshold as f32 + 15.0 {
+                        ("Moderate", darken(AMBER, 0.3))
+                    } else {
+                        ("Optimal", SAGE)
+                    }
+                }
+            };
+            widgets::gauge(
+                ui,
+                gauge_w - 44.0,
+                self.smooth_moisture,
+                threshold,
+                has_data,
+                dry,
+                status_label,
+                status_color,
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let raw = self
+                    .reading
+                    .as_ref()
+                    .map(|r| r.raw_adc.to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                ui.label(RichText::new("Raw ADC: ").size(11.5).color(MUTED));
+                ui.label(RichText::new(raw).size(12.0).monospace().color(TEXT));
+                ui.add_space(10.0);
+                let st = self
+                    .reading
+                    .as_ref()
+                    .map(|r| r.status.label())
+                    .unwrap_or("—");
+                ui.label(RichText::new("Status: ").size(11.5).color(MUTED));
+                ui.label(RichText::new(st).size(12.0).color(TEXT));
+            });
+        });
+    }
+
+    fn ui_threshold_card(&mut self, ui: &mut Ui, node_id: &str) {
+        let threshold = self.selected_threshold();
+        theme::card_frame().show(ui, |ui| {
+            widgets::section_title(
+                ui,
+                "Moisture Thresholds",
+                &format!("Dry soil alert below {threshold}%"),
+            );
+            ui.add_space(6.0);
+
+            // Band visualization: dry zone vs optimal zone.
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+            let dry_w = rect.width() * (threshold as f32 / 100.0);
+            let dry_rect = Rect::from_min_size(rect.min, vec2(dry_w, rect.height()));
+            let ok_rect = Rect::from_min_max(pos2(rect.left() + dry_w, rect.top()), rect.max);
+            ui.painter()
+                .rect_filled(dry_rect, 6.0, with_alpha(TERRA, 40));
+            ui.painter().rect_filled(ok_rect, 6.0, with_alpha(SAGE, 36));
+            ui.painter().text(
+                pos2(dry_rect.center().x, rect.center().y),
+                Align2::CENTER_CENTER,
+                format!("Dry: <{threshold}%"),
+                FontId::proportional(9.5),
+                darken(TERRA, 0.25),
+            );
+            if ok_rect.width() > 90.0 {
+                ui.painter().text(
+                    pos2(ok_rect.center().x, rect.center().y),
+                    Align2::CENTER_CENTER,
+                    format!("Optimal: {threshold}–100%"),
+                    FontId::proportional(9.5),
+                    darken(SAGE, 0.2),
+                );
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let mut t = self.threshold_input;
                 if ui
                     .add(
-                        egui::DragValue::new(&mut cd)
-                            .clamp_range(0..=86400)
-                            .suffix(" s"),
+                        egui::Slider::new(&mut t, 0..=100)
+                            .suffix("%")
+                            .show_value(false),
                     )
                     .changed()
                 {
-                    self.prefs.notification_cooldown_secs = cd as u64;
-                    changed = true;
+                    self.threshold_input = t;
+                }
+                let mut numeric = self.threshold_input as i32;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut numeric)
+                            .clamp_range(0..=100)
+                            .suffix("%")
+                            .fixed_decimals(0),
+                    )
+                    .changed()
+                {
+                    self.threshold_input = numeric.clamp(0, 100) as u8;
+                }
+            });
+            // Commit the threshold when the drag settles (pointer release or
+            // Enter), so dragging does not write on every frame.
+            let settled = self.threshold_input != self.last_sent_threshold;
+            let want_send = settled
+                && (ui.input(|i| i.pointer.any_released())
+                    || ui.input(|i| i.keys_down.contains(&egui::Key::Enter)));
+            if want_send {
+                self.last_sent_threshold = self.threshold_input;
+                self.engine.send(UiCommand::SetNodeThreshold(
+                    node_id.to_string(),
+                    self.threshold_input,
+                ));
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let wet_rec = self.cfg_wet_recovery.max(threshold.saturating_add(1));
+                if widgets::button(
+                    ui,
+                    "Push to node",
+                    widgets::ButtonStyle::Primary,
+                    self.device_config.is_some(),
+                )
+                .clicked()
+                {
+                    self.last_sent_threshold = self.threshold_input;
+                    self.engine.send(UiCommand::PushThresholds(
+                        node_id.to_string(),
+                        self.threshold_input,
+                        wet_rec,
+                    ));
+                    self.form_message = Some((
+                        true,
+                        format!(
+                            "Pushing thresholds (dry {}%, recovery {}%) to node…",
+                            self.threshold_input, wet_rec
+                        ),
+                    ));
+                }
+                if widgets::button(
+                    ui,
+                    "Save on node",
+                    widgets::ButtonStyle::Soft,
+                    self.device_config.is_some(),
+                )
+                .clicked()
+                {
+                    self.engine.send(UiCommand::SendCommand(
+                        protocol::CMD_SAVE_SETTINGS.to_string(),
+                    ));
+                    self.form_message = Some((true, "Save-to-NVS requested.".to_string()));
                 }
             });
 
-            ui.add_space(4.0);
-            if ui
-                .checkbox(
-                    &mut self.prefs.background_on_close,
-                    "Keep running in background when window is closed",
-                )
-                .changed()
-            {
-                changed = true;
+            ui.add_space(8.0);
+            let mut alert_on = self.alert_enabled;
+            if widgets::toggle(ui, &mut alert_on, "Dry-soil toast alerts").changed() {
+                self.alert_enabled = alert_on;
+                self.send_node_alerts_update(node_id);
             }
-            if changed {
-                self.save_prefs();
-            }
-            ui.label(
-                RichText::new(
-                    "Closing the window minimizes SoilSense to the taskbar; the background engine keeps reading BLE data and can still raise notifications while minimized. Alerts cannot fire when the app is quit, the device is disconnected, or the ESP32 is in deep sleep.",
-                )
-                .size(11.0)
-                .color(DIM),
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Cooldown").size(11.5).color(MUTED));
+                let mut cd = self.cooldown_minutes;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut cd)
+                            .clamp_range(1..=10080)
+                            .suffix(" min"),
+                    )
+                    .changed()
+                {
+                    self.cooldown_minutes = cd;
+                    self.send_node_alerts_update(node_id);
+                }
+                ui.label(
+                    RichText::new("between repeat alerts while dry")
+                        .size(10.5)
+                        .color(DIM),
+                );
+            });
+            self.ui_form_message(ui);
+        });
+    }
+
+    fn send_node_alerts_update(&mut self, node_id: &str) {
+        let cfg = NodeConfig {
+            id: node_id.to_string(),
+            name: self.node_name_input.clone(),
+            name_custom: false,
+            dry_threshold: self.selected_threshold(),
+            alert_enabled: self.alert_enabled,
+            alert_cooldown_secs: (self.cooldown_minutes as u64) * 60,
+        };
+        self.engine.send(UiCommand::UpdateNodeAlerts(cfg));
+    }
+
+    fn ui_trend_chart(&mut self, ui: &mut Ui) {
+        let threshold = self.selected_threshold();
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::section_title(
+                    ui,
+                    "Historical Moisture Trend",
+                    &format!(
+                        "{} stored readings · {} shown",
+                        self.history_len,
+                        self.history.len()
+                    ),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for range in TrendRange::ALL.iter().rev() {
+                        if widgets::button(
+                            ui,
+                            range.label(),
+                            if self.trend_range == *range {
+                                widgets::ButtonStyle::Primary
+                            } else {
+                                widgets::ButtonStyle::Soft
+                            },
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.trend_range = *range;
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            let now = chrono::Local::now().timestamp_millis();
+            let readings = filter_range(&self.history, self.trend_range, now);
+            widgets::trend_chart(ui, &readings, self.trend_range.title(), threshold, 190.0);
+        });
+    }
+
+    fn ui_stat_strip(&mut self, ui: &mut Ui) {
+        let threshold = self.selected_threshold();
+        let raw = self
+            .reading
+            .as_ref()
+            .map(|r| r.raw_adc.to_string())
+            .unwrap_or_else(|| "—".to_string());
+        let rssi = self
+            .nodes
+            .iter()
+            .find(|n| Some(n.id.as_str()) == self.selected_node.as_deref())
+            .and_then(|n| n.rssi)
+            .map(|v| format!("{v} dBm"))
+            .unwrap_or_else(|| "—".to_string());
+        let sampling = self
+            .device_config
+            .as_ref()
+            .map(|c| format!("{} ms", c.sampling_interval_ms))
+            .unwrap_or_else(|| "—".to_string());
+        let last_packet = self
+            .reading
+            .as_ref()
+            .map(|r| {
+                r.epoch_ms()
+                    .map(|t| format_time_ago(Duration::from_millis((now_ms() - t).max(0) as u64)))
+                    .unwrap_or_else(|| "—".to_string())
+            })
+            .unwrap_or_else(|| "—".to_string());
+        let daily = self
+            .daily_average
+            .map(|v| format!("{v:.1}%"))
+            .unwrap_or_else(|| "—".to_string());
+        let watering = match self.reading.as_ref().map(|r| r.moisture_percent) {
+            Some(m) if m < threshold => "Yes".to_string(),
+            Some(m) if m < threshold.saturating_add(5) => "Soon".to_string(),
+            Some(_) => "No".to_string(),
+            None => "—".to_string(),
+        };
+
+        let tile_w = ((ui.available_width() - 50.0) / 6.0).max(120.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            widgets::stat_tile(ui, tile_w, "RAW ADC", &raw, "12-bit probe", MOSS);
+            widgets::stat_tile(ui, tile_w, "BLE LINK", &rssi, "last advertisement", SAGE);
+            widgets::stat_tile(ui, tile_w, "SAMPLING", &sampling, "device interval", TERRA);
+            widgets::stat_tile(
+                ui,
+                tile_w,
+                "LAST PACKET",
+                &last_packet,
+                "received by app",
+                AMBER,
+            );
+            widgets::stat_tile(ui, tile_w, "DAILY AVERAGE", &daily, "last 24 h", SAGE);
+            widgets::stat_tile(
+                ui,
+                tile_w,
+                "WATERING NEEDED",
+                &watering,
+                &format!("threshold {threshold}%"),
+                TERRA,
             );
         });
+    }
+
+    fn ui_device_configuration(&mut self, ui: &mut Ui, connected: bool) {
+        let header = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            egui::Id::new("device_config"),
+            self.show_config,
+        )
+        .show_header(ui, |ui| {
+            widgets::section_title(
+                ui,
+                "Device Configuration",
+                "calibration · thresholds · intervals · LCD (written over BLE)",
+            );
+        });
+        self.show_config = header.is_open();
+        if header.is_open() {
+            header.body(|ui| {
+                let current_raw = self.reading.as_ref().map(|r| r.raw_adc);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Current raw ADC").size(12.5).color(MUTED));
+                    ui.label(
+                        RichText::new(
+                            current_raw
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "—".to_string()),
+                        )
+                        .size(15.0)
+                        .monospace()
+                        .strong()
+                        .color(SAGE),
+                    );
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Dry raw (0–4095)").size(12.5).color(TEXT));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.dry_input)
+                            .desired_width(80.0)
+                            .hint_text("3200"),
+                    );
+                    if widgets::button(
+                        ui,
+                        "Use current",
+                        widgets::ButtonStyle::Soft,
+                        connected && current_raw.is_some(),
+                    )
+                    .clicked()
+                    {
+                        if let Some(v) = current_raw {
+                            self.dry_input = v.to_string();
+                        }
+                    }
+                    if widgets::button(
+                        ui,
+                        "Set dry here",
+                        widgets::ButtonStyle::Soft,
+                        connected,
+                    )
+                    .clicked()
+                    {
+                        self.engine
+                            .send(UiCommand::SendCommand(protocol::CMD_SET_DRY_HERE.to_string()));
+                        self.form_message =
+                            Some((true, "Dry calibration set from current reading.".to_string()));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Wet raw (0–4095)").size(12.5).color(TEXT));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.wet_input)
+                            .desired_width(80.0)
+                            .hint_text("1400"),
+                    );
+                    if widgets::button(
+                        ui,
+                        "Use current",
+                        widgets::ButtonStyle::Soft,
+                        connected && current_raw.is_some(),
+                    )
+                    .clicked()
+                    {
+                        if let Some(v) = current_raw {
+                            self.wet_input = v.to_string();
+                        }
+                    }
+                    if widgets::button(
+                        ui,
+                        "Set wet here",
+                        widgets::ButtonStyle::Soft,
+                        connected,
+                    )
+                    .clicked()
+                    {
+                        self.engine
+                            .send(UiCommand::SendCommand(protocol::CMD_SET_WET_HERE.to_string()));
+                        self.form_message =
+                            Some((true, "Wet calibration set from current reading.".to_string()));
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Sampling interval").size(12.5).color(MUTED));
+                    ui.add(
+                        egui::DragValue::new(&mut self.cfg_sampling_ms)
+                            .clamp_range(1000..=3_600_000)
+                            .speed(100.0)
+                            .suffix(" ms"),
+                    );
+                    ui.label(RichText::new("Sleep interval").size(12.5).color(MUTED));
+                    ui.add(
+                        egui::DragValue::new(&mut self.cfg_sleep_ms)
+                            .clamp_range(0..=3_600_000)
+                            .speed(100.0)
+                            .suffix(" ms"),
+                    );
+                    ui.label(RichText::new("0 = off").size(10.5).color(DIM));
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.cfg_lcd_enabled, "LCD enabled");
+                    ui.label(RichText::new("I²C address").size(12.5).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cfg_lcd_address)
+                            .desired_width(60.0)
+                            .hint_text("0x27"),
+                    );
+                    ui.label(RichText::new("Wet recovery").size(12.5).color(MUTED));
+                    let mut wr = self.cfg_wet_recovery as i32;
+                    if ui
+                        .add(egui::DragValue::new(&mut wr).clamp_range(0..=100).suffix("%"))
+                        .changed()
+                    {
+                        self.cfg_wet_recovery = wr.clamp(0, 100) as u8;
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::button(
+                        ui,
+                        "Apply settings",
+                        widgets::ButtonStyle::Primary,
+                        connected,
+                    )
+                    .clicked()
+                    {
+                        match self.build_config_from_inputs() {
+                            Ok(cfg) => {
+                                self.engine.send(UiCommand::WriteConfig(cfg));
+                                self.form_message = Some((
+                                    true,
+                                    "Settings sent to node; waiting for confirmation…".to_string(),
+                                ));
+                            }
+                            Err(e) => self.form_message = Some((false, e)),
+                        }
+                    }
+                    if widgets::button(
+                        ui,
+                        "Apply calibration",
+                        widgets::ButtonStyle::Soft,
+                        connected,
+                    )
+                    .clicked()
+                    {
+                        match calibration_inputs(&self.dry_input, &self.wet_input) {
+                            Ok((dry, wet)) => {
+                                self.engine
+                                    .send(UiCommand::WriteCalibration(dry, wet));
+                                self.form_message = Some((
+                                    true,
+                                    format!("Sending calibration (dry={dry}, wet={wet})…"),
+                                ));
+                            }
+                            Err(e) => self.form_message = Some((false, e)),
+                        }
+                    }
+                    if widgets::button(
+                        ui,
+                        "Reset defaults",
+                        widgets::ButtonStyle::Soft,
+                        connected,
+                    )
+                    .clicked()
+                    {
+                        self.engine
+                            .send(UiCommand::SendCommand(protocol::CMD_RESET_DEFAULTS.to_string()));
+                        self.form_message = Some((
+                            true,
+                            "Reset-to-defaults requested; device config will reload.".to_string(),
+                        ));
+                    }
+                });
+
+                self.ui_form_message(ui);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Calibration is an empirical linear map (dry→wet, reversed sensors supported); moisture % is computed by the firmware, not a laboratory measurement.",
+                    )
+                    .size(10.5)
+                    .color(DIM),
+                );
+            });
+        }
+    }
+
+    fn ui_alerts_preferences(&mut self, ui: &mut Ui) {
+        let header = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            egui::Id::new("alerts_prefs"),
+            self.show_prefs,
+        )
+        .show_header(ui, |ui| {
+            widgets::section_title(
+                ui,
+                "Alerts & Preferences",
+                "Windows toasts · cooldowns · background operation",
+            );
+        });
+        self.show_prefs = header.is_open();
+        if header.is_open() {
+            header.body(|ui| {
+                let mut changed = false;
+                changed |= widgets_toggle_row(
+                    ui,
+                    &mut self.pref_notif_enabled,
+                    "Enable local notifications",
+                );
+                ui.add_enabled_ui(self.pref_notif_enabled, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        changed |= widgets_toggle_row(ui, &mut self.pref_notify_dry, "Dry soil");
+                        changed |=
+                            widgets_toggle_row(ui, &mut self.pref_notify_recovered, "Recovered");
+                        changed |=
+                            widgets_toggle_row(ui, &mut self.pref_notify_error, "Sensor error");
+                        changed |= widgets_toggle_row(
+                            ui,
+                            &mut self.pref_notify_disconnect,
+                            "Disconnect",
+                        );
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Session cooldown").size(12.0).color(MUTED));
+                    let mut cd = self.pref_cooldown_secs;
+                    if ui
+                        .add(egui::DragValue::new(&mut cd).clamp_range(0..=86400).suffix(" s"))
+                        .changed()
+                    {
+                        self.pref_cooldown_secs = cd;
+                        changed = true;
+                    }
+                    ui.label(RichText::new("max history").size(12.0).color(MUTED));
+                    let mut mh = self.pref_max_history;
+                    if ui
+                        .add(egui::DragValue::new(&mut mh).clamp_range(100..=20000).speed(50.0))
+                        .changed()
+                    {
+                        self.pref_max_history = mh;
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Default new-node threshold").size(12.0).color(MUTED));
+                    let mut t = self.pref_default_threshold;
+                    if ui
+                        .add(egui::DragValue::new(&mut t).clamp_range(0..=100).suffix("%"))
+                        .changed()
+                    {
+                        self.pref_default_threshold = t;
+                        changed = true;
+                    }
+                    ui.label(RichText::new("Default cooldown").size(12.0).color(MUTED));
+                    let mut c = self.pref_default_cooldown;
+                    if ui
+                        .add(egui::DragValue::new(&mut c).clamp_range(60..=604800).suffix(" s"))
+                        .changed()
+                    {
+                        self.pref_default_cooldown = c;
+                        changed = true;
+                    }
+                });
+                changed |= widgets_toggle_row(
+                    ui,
+                    &mut self.pref_background_on_close,
+                    "Keep running in background when window is closed (minimize to taskbar)",
+                );
+                if changed {
+                    self.save_prefs();
+                }
+                ui.label(
+                    RichText::new(
+                        "Dry alerts use each node's own threshold/cooldown (see Thresholds card). Background mode is a normal minimized window — no service, no tray icon, no auto-start.",
+                    )
+                    .size(10.5)
+                    .color(DIM),
+                );
+                if self.history_len > 0 {
+                    if let Some(node_id) = self.selected_node.clone() {
+                        if widgets::button(
+                            ui,
+                            "Clear this node's history",
+                            widgets::ButtonStyle::Soft,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.engine.send(UiCommand::ClearHistory(node_id));
+                            self.form_message =
+                                Some((true, "History cleared.".to_string()));
+                        }
+                    }
+                }
+                self.ui_form_message(ui);
+            });
+        }
     }
 
     fn build_config_from_inputs(&self) -> Result<DeviceConfig, String> {
         let lcd_addr = parse_lcd_address(&self.cfg_lcd_address)?;
-        let mut cfg = self.config.clone();
-        cfg.dry_threshold = self.cfg_dry_threshold;
-        cfg.wet_recovery = self.cfg_wet_recovery;
+        let mut cfg = self.device_config.clone().unwrap_or_default();
         cfg.sampling_interval_ms = self.cfg_sampling_ms;
         cfg.sleep_interval_ms = self.cfg_sleep_ms;
         cfg.lcd_enabled = self.cfg_lcd_enabled;
         cfg.lcd_address = lcd_addr;
-        cfg.name = self.cfg_name.trim().to_string();
+        cfg.wet_recovery = self.cfg_wet_recovery;
         cfg.validate()?;
         Ok(cfg)
     }
 
-    fn ui_history(&mut self, ui: &mut Ui) {
-        let storage = self.store.base_dir().display().to_string();
-        theme::card_frame().show(ui, |ui| {
-            widgets::section_header(
-                ui,
-                "Measurement history",
-                &format!("{} stored locally · {}", self.history_len, storage),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("CSV export path").size(12.0).color(MUTED));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.export_path).desired_width(320.0),
-                );
-            });
-            ui.horizontal_wrapped(|ui| {
-                if widgets::pill_button(ui, "Export CSV", TEAL, CYAN, self.history_len > 0)
-                    .clicked()
-                {
-                    let hist = self.engine.shared.lock().unwrap().history.clone();
-                    let path = std::path::PathBuf::from(self.export_path.trim());
-                    match self.store.export_csv(&hist, &path) {
-                        Ok(_) => {
-                            self.form_message = Some((
-                                true,
-                                format!("Exported {} rows to {}", hist.len(), path.display()),
-                            ))
-                        }
-                        Err(e) => self.form_message = Some((false, e)),
-                    }
-                }
-                if widgets::ghost_button(ui, "Clear history", self.history_len > 0).clicked() {
-                    self.engine.send(UiCommand::ClearHistory);
-                    self.form_message = Some((true, "History cleared.".to_string()));
-                }
-            });
-            ui.add_space(4.0);
-            self.ui_form_message(ui);
-            ui.add_space(4.0);
-
-            if self.history_recent.is_empty() {
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new(
-                        "No history yet. Connect to a SoilSense device to start collecting measurements.",
-                    )
-                    .size(12.5)
-                    .color(DIM),
-                );
-                ui.add_space(12.0);
-            } else {
-                let rows = self.history_recent.clone();
-                ScrollArea::vertical()
-                    .id_source("history_scroll")
-                    .max_height(300.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        egui::Grid::new("history_grid")
-                            .num_columns(5)
-                            .spacing(vec2(22.0, 7.0))
-                            .show(ui, |ui| {
-                                for h in ["Time", "Moisture", "Raw ADC", "Status", "Valid"] {
-                                    ui.label(
-                                        RichText::new(h).size(11.5).strong().color(MUTED),
-                                    );
-                                }
-                                ui.end_row();
-                                for m in rows.iter().rev() {
-                                    let time =
-                                        m.timestamp.get(11..19).unwrap_or(m.timestamp.as_str());
-                                    ui.label(
-                                        RichText::new(time).monospace().size(12.0).color(TEXT),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{}%", m.moisture_percent))
-                                            .size(12.5)
-                                            .color(status_color(m.status)),
-                                    );
-                                    ui.label(
-                                        RichText::new(m.raw_adc.to_string())
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(TEXT),
-                                    );
-                                    ui.label(
-                                        RichText::new(m.status.label())
-                                            .size(12.0)
-                                            .color(status_color(m.status)),
-                                    );
-                                    ui.label(
-                                        RichText::new(if m.valid { "yes" } else { "no" })
-                                            .size(12.0)
-                                            .color(if m.valid { TEAL } else { CORAL }),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                ui.label(
-                    RichText::new(format!(
-                        "Showing the most recent {} stored entries. CSV export includes the full local history.",
-                        rows.len()
-                    ))
-                    .size(10.5)
-                    .color(DIM),
-                );
+    fn export_csv(&mut self, node_id: &str) {
+        let hist = self.history.clone();
+        if hist.is_empty() {
+            self.form_message = Some((false, "No history to export yet.".to_string()));
+            return;
+        }
+        let fname = format!(
+            "soilsense-export-{}-{}.csv",
+            node_id,
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let path = std::path::Path::new(&self.data_dir).join(fname);
+        let rows: Vec<(&str, &Reading)> = hist.iter().map(|r| (node_id, r)).collect();
+        match self.store.export_csv(&rows, &path) {
+            Ok(_) => {
+                self.form_message = Some((
+                    true,
+                    format!("Exported {} rows to {}", hist.len(), path.display()),
+                ));
             }
-        });
+            Err(e) => self.form_message = Some((false, e)),
+        }
     }
 }
 
@@ -1146,7 +1356,7 @@ impl eframe::App for SoilSenseApp {
 
         self.snapshot(now);
 
-        // Close-to-background: cancel close and minimize to the taskbar instead.
+        // Close-to-background: cancel close and minimize to the taskbar.
         if ctx.input(|i| i.viewport().close_requested())
             && self.prefs.background_on_close
             && !self.quitting
@@ -1157,15 +1367,16 @@ impl eframe::App for SoilSenseApp {
 
         // Smooth gauge animation.
         let target = self
-            .measurement
+            .reading
             .as_ref()
-            .map(|m| m.moisture_percent as f32)
+            .map(|r| r.moisture_percent as f32)
             .unwrap_or(0.0);
         let k = 1.0 - (-dt * 7.0).exp();
         self.smooth_moisture += (target - self.smooth_moisture) * k;
         if (target - self.smooth_moisture).abs() < 0.05 {
             self.smooth_moisture = target;
         }
+        let animating = (target - self.smooth_moisture).abs() > 0.05;
 
         let time = ctx.input(|i| i.time);
         theme::paint_background(ctx, time);
@@ -1173,78 +1384,59 @@ impl eframe::App for SoilSenseApp {
         egui::TopBottomPanel::top("header")
             .frame(
                 Frame::none()
-                    .fill(Color32::TRANSPARENT)
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
                     .inner_margin(Margin {
-                        left: 22.0,
-                        right: 22.0,
-                        top: 14.0,
+                        left: 18.0,
+                        right: 18.0,
+                        top: 10.0,
                         bottom: 10.0,
                     }),
             )
             .show(ctx, |ui| self.ui_header(ui));
+
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(272.0)
+            .frame(
+                Frame::none()
+                    .fill(BG_BOTTOM)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(Margin {
+                        left: 14.0,
+                        right: 14.0,
+                        top: 12.0,
+                        bottom: 12.0,
+                    }),
+            )
+            .show(ctx, |ui| self.ui_sidebar(ui));
 
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin {
-                        left: 22.0,
-                        right: 22.0,
-                        top: 4.0,
-                        bottom: 16.0,
+                        left: 16.0,
+                        right: 16.0,
+                        top: 12.0,
+                        bottom: 14.0,
                     }),
             )
             .show(ctx, |ui| {
-                let avail = ui.available_size();
-                let left_w = 300.0f32.min((avail.x * 0.36).max(260.0));
-                ui.horizontal_top(|ui| {
-                    let left_h = avail.y;
-                    ui.allocate_ui_with_layout(
-                        vec2(left_w, left_h),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ScrollArea::vertical()
-                                .id_source("left_scroll")
-                                .max_height(left_h)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.set_width(left_w - 12.0);
-                                    self.ui_left_column(ui);
-                                });
-                        },
-                    );
-                    ui.add_space(8.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(ui.available_width(), left_h),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(ui.available_width());
-                            self.ui_tabs(ui);
-                            ui.add_space(8.0);
-                            let content_h = ui.available_height().max(120.0);
-                            ScrollArea::vertical()
-                                .id_source("right_scroll")
-                                .max_height(content_h)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    match self.tab {
-                                        Tab::Dashboard => self.ui_dashboard(ui),
-                                        Tab::Calibrate => self.ui_calibrate(ui),
-                                        Tab::Settings => self.ui_settings(ui),
-                                        Tab::History => self.ui_history(ui),
-                                    }
-                                });
-                        },
-                    );
-                });
+                ScrollArea::vertical()
+                    .id_source("workspace_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.ui_workspace(ui);
+                    });
             });
 
-        // Animated in-app toast overlay (bottom-right).
+        // Soft toast banners (bottom-right).
         if !self.toasts.is_empty() {
             let toasts = self.toasts.clone();
             egui::Area::new(egui::Id::new("toast_overlay"))
-                .anchor(Align2::RIGHT_BOTTOM, vec2(-22.0, -22.0))
+                .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -18.0))
                 .order(egui::Order::Foreground)
                 .interactable(false)
                 .show(ctx, |ui| {
@@ -1252,45 +1444,84 @@ impl eframe::App for SoilSenseApp {
                 });
         }
 
-        // Keep background animations and toast fade-ins smooth (~30 fps).
-        ctx.request_repaint_after(Duration::from_millis(33));
+        // Repaint continuously only while something animates; otherwise a
+        // slow heartbeat keeps the UI fresh without burning CPU.
+        let busy = animating
+            || !self.toasts.is_empty()
+            || matches!(
+                self.connection,
+                ConnectionState::Scanning
+                    | ConnectionState::Connecting
+                    | ConnectionState::Reconnecting
+            );
+        if busy {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(1000));
+        }
     }
 }
 
-// ---- Helpers ---------------------------------------------------------------
+// ---- Helpers ---------------------------------------------------------------------------
 
-fn status_color(status: SensorStatus) -> Color32 {
-    match status {
-        SensorStatus::Ok | SensorStatus::Wet => TEAL,
-        SensorStatus::Dry => AMBER,
-        SensorStatus::Disconnected
-        | SensorStatus::OutOfRange
-        | SensorStatus::CalibrationInvalid
-        | SensorStatus::Unknown => CORAL,
+fn widgets_toggle_row(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
+    let mut v = *value;
+    let resp = widgets::toggle(ui, &mut v, label);
+    if resp.clicked() {
+        *value = v;
+        return true;
     }
+    false
 }
 
-fn gauge_colors(status: Option<SensorStatus>) -> (Color32, Color32) {
-    match status {
-        Some(SensorStatus::Ok) | Some(SensorStatus::Wet) => (TEAL, CYAN),
-        Some(SensorStatus::Dry) => (AMBER, CORAL),
-        Some(SensorStatus::Disconnected)
-        | Some(SensorStatus::OutOfRange)
-        | Some(SensorStatus::CalibrationInvalid) => (CORAL, PINK),
-        _ => (SLATE, VIOLET),
-    }
+fn filter_range(readings: &[Reading], range: TrendRange, now: i64) -> Vec<Reading> {
+    let cutoff = now - range.duration_secs() * 1000;
+    readings
+        .iter()
+        .filter(|r| match r.epoch_ms() {
+            Some(t) => t >= cutoff,
+            None => true,
+        })
+        .cloned()
+        .collect()
 }
 
-fn raw_to_percent(raw: u16, dry: u16, wet: u16) -> u8 {
-    if dry == wet {
-        return 0;
-    }
-    let percent: i32 = if dry > wet {
-        (dry as i32 - raw as i32) * 100 / (dry as i32 - wet as i32)
+fn now_ms() -> i64 {
+    chrono::Local::now().timestamp_millis()
+}
+
+fn format_time_ago(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s ago")
+    } else if s < 3600 {
+        format!("{} min ago", s / 60)
+    } else if s < 86400 {
+        format!("{} h ago", s / 3600)
     } else {
-        (raw as i32 - dry as i32) * 100 / (wet as i32 - dry as i32)
-    };
-    percent.clamp(0, 100) as u8
+        format!("{} d ago", s / 86400)
+    }
+}
+
+fn calibration_inputs(dry: &str, wet: &str) -> Result<(u16, u16), String> {
+    let dry = dry
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "Dry value must be a number between 0 and 4095.".to_string())?;
+    let wet = wet
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "Wet value must be a number between 0 and 4095.".to_string())?;
+    if dry > 4095 || wet > 4095 {
+        return Err("Calibration raw values must be between 0 and 4095.".to_string());
+    }
+    if dry == wet {
+        return Err("Dry and wet calibration must differ.".to_string());
+    }
+    if dry.abs_diff(wet) < 100 {
+        return Err("Dry/wet separation must be at least 100 ADC counts.".to_string());
+    }
+    Ok((dry, wet))
 }
 
 fn parse_lcd_address(s: &str) -> Result<u8, String> {

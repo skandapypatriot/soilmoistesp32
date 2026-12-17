@@ -78,3 +78,17 @@ Tracked unresolved matters and known limitations. Status legend: `open`, `mitiga
 - **Relevant files:** `desktop/src/app.rs`, `desktop/src/engine.rs`, `docs/portable-app.md`
 - **Suggested resolution:** Optionally add tray icon support with a notification-area menu if desired, while keeping the app portable and service-free.
 - **Status:** open (documented limitation)
+
+## ISS-012
+- **Description:** The desktop app supports a single active BLE connection at a time. Multiple nodes can be discovered/saved with per-node thresholds, alert settings, and history, but only one node streams live data; the WinRT backend manages one GATT link.
+- **Impact:** With several SoilSense nodes in range, only the connected node shows live readings; the others show last-known/saved state.
+- **Relevant files:** `desktop/src/ble/windows_ble.rs`, `desktop/src/engine.rs`
+- **Suggested resolution:** Extend the backend to a per-device connection state machine (N simultaneous GATT connections) if multi-node live monitoring is required; the domain layer (history/alerts) is already per-node and ready.
+- **Status:** open (documented limitation)
+
+## ISS-013
+- **Description:** The UI design template referenced soil temperature, battery level, and EC readings. The ESP32 firmware does not provide these sensors/values, so they are not displayed (no fabricated data).
+- **Impact:** The secondary telemetry strip shows only what the device actually reports (raw ADC, RSSI, sampling interval, last packet, daily average, watering needed).
+- **Relevant files:** `firmware/src/sensor.cpp`, `desktop/src/app.rs`
+- **Suggested resolution:** Add temperature/battery sensing to the firmware and extend the measurement JSON + protocol doc if those metrics are wanted.
+- **Status:** open (documented gap)

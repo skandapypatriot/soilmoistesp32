@@ -6,14 +6,14 @@
 //! read/write/subscribe for the SoilSense GATT profile.
 
 use crate::ble::protocol;
-use crate::models::measurement::{Measurement, MeasurementSnapshot, SensorStatus};
-use crate::models::settings::DeviceConfig;
+use crate::storage::config::DeviceConfig;
+use crate::telemetry::reading::{MeasurementSnapshot, Reading, SensorStatus};
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{GUID, HSTRING};
 use windows::Devices::Bluetooth::Advertisement::{
@@ -43,6 +43,8 @@ pub enum ConnectionState {
     Scanning,
     Connecting,
     Connected,
+    /// A previously connected link was lost; the backend is retrying.
+    Reconnecting,
     Error(String),
 }
 
@@ -50,7 +52,7 @@ pub enum ConnectionState {
 pub enum BleEvent {
     State(ConnectionState),
     Devices(Vec<DiscoveredDevice>),
-    Measurement(Measurement),
+    Measurement(Reading),
     Config(DeviceConfig),
     FirmwareVersion(String),
     Info(String),
@@ -149,7 +151,29 @@ struct Worker {
     watcher: Option<BluetoothLEAdvertisementWatcher>,
     connected: Option<ConnectedContext>,
     scanning: bool,
+    // --- connection resilience state ---
+    /// User asked to stay connected: retry after unexpected link loss.
+    auto_reconnect: bool,
+    /// Last address the user connected to (hex BLE address as u64).
+    connect_target: Option<u64>,
+    /// When a reconnect attempt is due.
+    next_retry: Option<Instant>,
+    retry_count: u32,
+    /// Last periodic link health check.
+    last_health_check: Instant,
 }
+
+/// Backoff schedule for auto-reconnect attempts (capped at the last entry).
+const RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+];
+
+/// Interval between lightweight link health-check reads.
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 impl Worker {
     fn new(event_tx: Sender<BleEvent>) -> Self {
@@ -159,6 +183,11 @@ impl Worker {
             watcher: None,
             connected: None,
             scanning: false,
+            auto_reconnect: false,
+            connect_target: None,
+            next_retry: None,
+            retry_count: 0,
+            last_health_check: Instant::now(),
         }
     }
 
@@ -178,11 +207,64 @@ impl Worker {
             match cmd_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(cmd) => self.handle_command(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // periodic no-op; keeps thread alive
+                    // Idle tick: drive reconnect backoff + link health checks.
+                    self.tick();
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
+    }
+
+    /// Periodic maintenance: reconnect scheduling and link health checks.
+    fn tick(&mut self) {
+        // 1) Reconnect backoff.
+        if let Some(at) = self.next_retry {
+            if Instant::now() >= at {
+                self.next_retry = None;
+                if let Some(addr) = self.connect_target {
+                    self.emit_state(ConnectionState::Connecting);
+                    self.attempt_connect(addr, false);
+                }
+            }
+        }
+
+        // 2) Health check: a small GATT read detects out-of-range/powered-off
+        //    devices that WinRT does not otherwise report as disconnected.
+        if self.connected.is_some()
+            && self.next_retry.is_none()
+            && self.last_health_check.elapsed() >= HEALTH_CHECK_INTERVAL
+        {
+            self.last_health_check = Instant::now();
+            if self
+                .read_char_string(protocol::CHAR_FIRMWARE_VERSION)
+                .is_err()
+            {
+                self.handle_lost_connection();
+            }
+        }
+    }
+
+    /// A previously connected device became unreachable.
+    fn handle_lost_connection(&mut self) {
+        self.connected = None;
+        self.last_health_check = Instant::now();
+        if self.auto_reconnect && self.connect_target.is_some() {
+            self.schedule_retry();
+        } else {
+            self.emit_state(ConnectionState::Disconnected);
+        }
+    }
+
+    fn schedule_retry(&mut self) {
+        self.retry_count = self.retry_count.saturating_add(1);
+        let idx = (self.retry_count - 1).min(RETRY_DELAYS.len() as u32 - 1) as usize;
+        self.next_retry = Some(Instant::now() + RETRY_DELAYS[idx]);
+        self.emit_state(ConnectionState::Reconnecting);
+        self.emit_info(format!(
+            "Connection lost. Reconnecting (attempt {}, retrying in {}s)...",
+            self.retry_count,
+            RETRY_DELAYS[idx].as_secs()
+        ));
     }
 
     fn handle_command(&mut self, cmd: Command) {
@@ -305,9 +387,6 @@ impl Worker {
     }
 
     fn connect(&mut self, id: &str) {
-        self.stop_scan();
-        self.emit_state(ConnectionState::Connecting);
-
         let addr = match u64::from_str_radix(id.trim(), 16) {
             Ok(a) => a,
             Err(_) => {
@@ -316,67 +395,81 @@ impl Worker {
                 return;
             }
         };
+        // A user-initiated connect opts into auto-reconnect for this target.
+        self.auto_reconnect = true;
+        self.connect_target = Some(addr);
+        self.retry_count = 0;
+        self.next_retry = None;
+        self.emit_state(ConnectionState::Connecting);
+        self.attempt_connect(addr, true);
+    }
 
-        let device =
-            match BluetoothLEDevice::FromBluetoothAddressAsync(addr).and_then(|op| op.get()) {
-                Ok(d) => d,
-                Err(e) => {
-                    self.emit_error(format!("Failed to connect to device: {e}"));
-                    self.emit_state(ConnectionState::Error("Connect failed".into()));
-                    return;
+    /// Full connect sequence for an address. `announce` distinguishes a
+    /// user-initiated connect (verbose errors) from a silent reconnect retry.
+    fn attempt_connect(&mut self, addr: u64, announce: bool) {
+        self.stop_scan();
+        match self.do_connect(addr) {
+            Ok(reconnected) => {
+                self.retry_count = 0;
+                self.next_retry = None;
+                self.last_health_check = Instant::now();
+                self.emit_state(ConnectionState::Connected);
+                if reconnected {
+                    self.emit_info("Reconnected to SoilSense device.");
+                } else {
+                    self.emit_info("Connected to SoilSense device.");
                 }
-            };
+                // Subscribe to notifications and do initial read.
+                self.subscribe_notifications();
+                self.refresh();
+            }
+            Err(e) => {
+                if announce {
+                    self.emit_error(e);
+                    self.emit_state(ConnectionState::Disconnected);
+                } else if self.auto_reconnect && self.connect_target.is_some() {
+                    self.schedule_retry();
+                } else {
+                    self.emit_state(ConnectionState::Disconnected);
+                }
+            }
+        }
+    }
+
+    /// Low-level connect + GATT discovery. Returns Ok(true) when this is a
+    /// re-establishment of a previously connected target.
+    fn do_connect(&mut self, addr: u64) -> Result<bool, String> {
+        let reconnected = self.connect_target == Some(addr) && self.retry_count > 0;
+
+        let device = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
+            .and_then(|op| op.get())
+            .map_err(|e| format!("Failed to connect to device: {e}"))?;
 
         let service_uuid = guid_from_str(protocol::SERVICE_UUID);
-        let services_result = match device
+        let services_result = device
             .GetGattServicesForUuidAsync(service_uuid)
             .and_then(|op| op.get())
-        {
-            Ok(r) => r,
-            Err(e) => {
-                self.emit_error(format!("Failed to discover GATT services: {e}"));
-                self.emit_state(ConnectionState::Error("Service discovery failed".into()));
-                return;
-            }
-        };
+            .map_err(|e| format!("Failed to discover GATT services: {e}"))?;
 
         let status = services_result
             .Status()
             .unwrap_or(GattCommunicationStatus::Unreachable);
         if status != GattCommunicationStatus::Success {
-            self.emit_error(format!("GATT service discovery failed with status {:?}. Make sure the device is a SoilSense sensor.", status));
-            self.emit_state(ConnectionState::Error("SoilSense service not found".into()));
-            return;
+            return Err(format!(
+                "GATT service discovery failed with status {:?}. Make sure the device is a SoilSense sensor.",
+                status
+            ));
         }
 
-        let services = match services_result.Services() {
-            Ok(s) => s,
-            Err(e) => {
-                self.emit_error(format!("Failed to read services: {e}"));
-                self.emit_state(ConnectionState::Error("Service read failed".into()));
-                return;
-            }
-        };
+        let services = services_result
+            .Services()
+            .map_err(|e| format!("Failed to read services: {e}"))?;
 
-        let service = match services.GetAt(0) {
-            Ok(s) => s,
-            Err(_) => {
-                self.emit_error("SoilSense GATT service not found on device.");
-                self.emit_state(ConnectionState::Error("Service not found".into()));
-                return;
-            }
-        };
+        let service = services
+            .GetAt(0)
+            .map_err(|_| "SoilSense GATT service not found on device.".to_string())?;
 
-        let chars = match self.discover_chars(&service) {
-            Ok(c) => c,
-            Err(e) => {
-                self.emit_error(e);
-                self.emit_state(ConnectionState::Error(
-                    "Characteristic discovery failed".into(),
-                ));
-                return;
-            }
-        };
+        let chars = self.discover_chars(&service)?;
 
         let ctx = ConnectedContext {
             device,
@@ -384,12 +477,7 @@ impl Worker {
             chars,
         };
         self.connected = Some(ctx);
-        self.emit_state(ConnectionState::Connected);
-        self.emit_info("Connected to SoilSense device.");
-
-        // Subscribe to notifications and do initial read.
-        self.subscribe_notifications();
-        self.refresh();
+        Ok(reconnected)
     }
 
     fn discover_chars(
@@ -479,6 +567,10 @@ impl Worker {
     fn disconnect(&mut self) {
         self.stop_scan();
         self.connected = None;
+        // A user-initiated disconnect must not trigger auto-reconnect.
+        self.auto_reconnect = false;
+        self.next_retry = None;
+        self.retry_count = 0;
         self.emit_state(ConnectionState::Disconnected);
     }
 
@@ -602,9 +694,7 @@ impl Worker {
         match self.read_char_string(protocol::CHAR_MEASUREMENT) {
             Ok(v) => {
                 if let Ok(snap) = MeasurementSnapshot::from_json(&v) {
-                    let _ = self
-                        .event_tx
-                        .send(BleEvent::Measurement(snap.to_measurement()));
+                    let _ = self.event_tx.send(BleEvent::Measurement(snap.to_reading()));
                 }
             }
             Err(_) => {
@@ -627,7 +717,7 @@ impl Worker {
                     let valid = !status.is_error();
                     let _ = self
                         .event_tx
-                        .send(BleEvent::Measurement(Measurement::now(m, r, status, valid)));
+                        .send(BleEvent::Measurement(Reading::now(m, r, status, valid)));
                 }
             }
         }
@@ -759,13 +849,13 @@ fn handle_notification(event_tx: &Sender<BleEvent>, uuid: &str, bytes: &[u8]) {
     {
         if let Ok(text) = std::str::from_utf8(bytes) {
             if let Ok(snap) = MeasurementSnapshot::from_json(text) {
-                let _ = event_tx.send(BleEvent::Measurement(snap.to_measurement()));
+                let _ = event_tx.send(BleEvent::Measurement(snap.to_reading()));
             }
         }
     } else if uuid == protocol::normalize_uuid(protocol::CHAR_MOISTURE_PERCENT) {
         if let Ok(v) = protocol::parse_u8_payload(bytes) {
-            // Partial update; UI will merge with last known values.
-            let _ = event_tx.send(BleEvent::Measurement(Measurement::now(
+            // Partial update; the engine merges with the last known values.
+            let _ = event_tx.send(BleEvent::Measurement(Reading::now(
                 v,
                 0,
                 SensorStatus::Unknown,

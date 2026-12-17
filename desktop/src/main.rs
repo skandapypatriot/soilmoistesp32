@@ -4,9 +4,9 @@
 mod app;
 mod ble;
 mod engine;
-mod models;
-mod services;
+mod notifications;
 mod storage;
+mod telemetry;
 mod ui;
 
 use app::SoilSenseApp;
@@ -16,9 +16,9 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SoilSense")
-            .with_inner_size([980.0, 760.0])
-            .with_min_inner_size([820.0, 620.0]),
+            .with_title("SoilSense — ESP32 Soil Moisture BLE Monitor")
+            .with_inner_size([1180.0, 780.0])
+            .with_min_inner_size([980.0, 640.0]),
         ..Default::default()
     };
 

@@ -33,25 +33,34 @@ Data flow:
 
 ## Desktop (Rust / eframe+egui)
 
-Modules:
-- `ble/protocol.rs` - UUIDs, payload helpers (mirrors firmware spec)
-- `ble/windows_ble.rs` - Windows WinRT BLE backend (scan/connect/GATT read/write/notify)
+Modules (clean separation of concerns):
+- `ble/protocol.rs` - UUIDs, payload helpers (mirrors firmware spec exactly)
+- `ble/windows_ble.rs` - Windows WinRT BLE backend (scan/connect/GATT read/write/notify, periodic link health checks, auto-reconnect with backoff)
 - `ble/stub.rs` - non-Windows stub (lets non-BLE logic compile/test on Linux)
-- `models/` - measurement/config data models + validation + parsing
-- `storage/local_store.rs` - portable JSON config/history + CSV export
-- `services/notifications.rs` - local notification policy/cooldown; Windows toast on Windows
-- `app.rs` - egui UI and application state
+- `engine.rs` - background engine thread: owns BLE backend, config, histories, alert monitors, cooldown gates; the UI never blocks on BLE or disk
+- `telemetry/reading.rs` - tolerant parsing of measurement JSON / u8 / u16-LE payloads
+- `telemetry/history.rs` - per-node bounded ring buffers, time-window filtering, daily averages
+- `telemetry/alerts.rs` - dry-soil threshold evaluation with recovery hysteresis + per-node cooldowns
+- `notifications/mod.rs` - Windows toast rendering + per-key cooldown gate
+- `storage/config.rs` - app preferences, per-node config, device config model (BLE JSON)
+- `storage/local_store.rs` - portable JSON config/history + legacy migration + CSV export
+- `ui/theme.rs`, `ui/widgets.rs` - soft light theme + custom painted widgets (gauge, trend chart, cards, toasts)
+- `app.rs` - egui UI layout and interaction
 - `main.rs` - native Windows entry point
 
 Threading:
-- The BLE backend runs on a worker thread and sends `BleEvent`s to the UI via `mpsc`.
-- The UI polls events on each frame and repaints periodically.
+- The BLE backend runs on a worker thread and sends `BleEvent`s via `mpsc`.
+- The engine thread drains BLE events + UI commands, updates shared state, persists throttled history, and evaluates alerts.
+- The UI thread reads an `Arc<Mutex<SharedState>>` snapshot each frame and sends `UiCommand`s; it repaints continuously only while animations/toasts/reconnects are active, otherwise a 1 s heartbeat.
 
 ## Storage
 
 - Device settings: ESP32 NVS (`Preferences` namespace `soilsense`)
-- Desktop local data: `soilsense-config.json`, `soilsense-history.json` (portable mode next to exe when writable; fallback `%LOCALAPPDATA%\SoilSense\`)
-- Export: CSV (user-chosen path; default next to app data)
+- Desktop local data (portable mode next to exe when writable; fallback `%LOCALAPPDATA%\SoilSense\`):
+  - `soilsense-config.json` - preferences + known nodes (v2; v1 auto-migrated)
+  - `soilsense-history-<nodeId>.json` - per-node measurement history
+  - `soilsense-history.json.migrated` - legacy flat history kept aside after migration
+- Export: CSV with a `node_id` column (default path next to app data)
 
 ## Safety / Robustness
 
