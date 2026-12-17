@@ -92,3 +92,17 @@ Tracked unresolved matters and known limitations. Status legend: `open`, `mitiga
 - **Relevant files:** `firmware/src/sensor.cpp`, `desktop/src/app.rs`
 - **Suggested resolution:** Add temperature/battery sensing to the firmware and extend the measurement JSON + protocol doc if those metrics are wanted.
 - **Status:** open (documented gap)
+
+## ISS-014
+- **Description:** `cargo audit` flags `webbrowser 0.8.15` (RUSTSEC-2026-0257, Unix-only `BROWSER` env argument injection). It is a transitive dependency of eframe 0.27 → egui-winit's `links` feature, which eframe enables unconditionally and cannot be disabled within the 0.27 line; the patched version (>=1.2.2) is semver-incompatible.
+- **Impact:** None for SoilSense in practice: the app never opens URLs and the vulnerable code path is Unix-only. The Security workflow ignores this single advisory with an inline justification.
+- **Relevant files:** `.github/workflows/security.yml`, `desktop/Cargo.toml`
+- **Suggested resolution:** Upgrade to egui/eframe 0.29+ (which drops or fixes the webbrowser dependency) as a separate migration effort; remove the `--ignore` then.
+- **Status:** mitigated (documented ignore; revisit on egui major upgrade)
+
+## ISS-015
+- **Description:** Several transitive crates are flagged as *unmaintained* by `cargo audit` (chrono, derivative, instant, paste, ttf-parser, zbus_names, zvariant, zvariant_derive). These are warnings, not vulnerabilities, and do not fail CI; they come from the egui 0.27 / winit 0.29 dependency tree.
+- **Impact:** No known exploitable issue; long-term maintenance risk only.
+- **Relevant files:** `desktop/Cargo.toml`
+- **Suggested resolution:** Same egui/eframe major upgrade as ISS-014; alternatively pin/replace individual crates where feasible.
+- **Status:** open (accepted warnings)

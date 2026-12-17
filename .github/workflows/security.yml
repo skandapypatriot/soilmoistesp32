@@ -32,7 +32,14 @@ jobs:
 
       - name: Audit desktop dependencies
         working-directory: desktop
-        run: cargo audit
+        # RUSTSEC-2026-0257 (webbrowser <1.2.2) is ignored with justification:
+        # - The vulnerable code path is Unix-only (`BROWSER` env argument injection).
+        # - `webbrowser` is a transitive dependency of eframe 0.27 -> egui-winit's
+        #   "links" feature, which eframe enables unconditionally; it cannot be
+        #   removed within the 0.27 line and the fix (>=1.2.2) is semver-incompatible.
+        # - SoilSense never opens URLs; the crate is dead weight in our dependency graph.
+        # Tracked in ISSUES.md (ISS-014); revisit on an egui/eframe major upgrade.
+        run: cargo audit --ignore RUSTSEC-2026-0257
 
   gitleaks:
     name: Secret scan
